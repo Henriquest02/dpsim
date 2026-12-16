@@ -568,6 +568,8 @@ PYBIND11_MODULE(dpsimpy, m) {
            &CPS::CIM::Reader::setExtnetVoltageTargetUnit, "unit"_a);
 #endif
 
+addPSSEReader(m);
+
   py::class_<CPS::CSVReader>(m, "CSVReader")
       .def(py::init<std::string, const std::string &,
                     std::map<std::string, std::string> &, CPS::Logger::Level>())

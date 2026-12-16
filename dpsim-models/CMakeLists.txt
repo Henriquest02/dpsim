@@ -17,6 +17,10 @@ set(MODELS_LIBRARIES
 
 add_subdirectory(src)
 
+if(DPSIM_BUILD_PSSE_TESTS)
+    add_subdirectory(tests/PSSE)
+endif()
+
 file(GLOB_RECURSE HEADER_FILES include/*.h)
 
 target_sources(dpsim-models PUBLIC

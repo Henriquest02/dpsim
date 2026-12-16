@@ -42,6 +42,7 @@ option(WITH_SPARSE             "Use sparse matrices in MNA-Solver"	ON)
 option(BUILD_SHARED_LIBS       "Build shared library" OFF)
 option(DPSIM_BUILD_EXAMPLES    "Build C++ examples" ON)
 option(DPSIM_BUILD_DOC         "Build documentation" ON)
+option(DPSIM_BUILD_PSSE_TESTS  "Build the PSS/E Reader tests (needs -DDPSIM_PSSE_CASES_DIR=<Cases>)" OFF)
 option(WITH_FMI                "Enable FMI 2.0/3.0 Model Exchange and Co-Simulation import" OFF)
 
 option(CGMES_BUILD             "Build with CGMES instead of CIMpp" OFF)
@@ -323,6 +324,10 @@ endif()
 
 if(WITH_PYBIND)
 	set(CMAKE_INSTALL_PYTHON_SITEPACKAGESDIR "${CMAKE_INSTALL_LIBDIR}/python${Python3_VERSION_MAJOR}.${Python3_VERSION_MINOR}/site-packages")
+endif()
+
+if(DPSIM_BUILD_PSSE_TESTS)
+    enable_testing()
 endif()
 
 add_subdirectory(dpsim-models)

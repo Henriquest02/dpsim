@@ -21,6 +21,7 @@
 
 #include <dpsim-models/Components.h>
 #include <dpsim-models/Logger.h>
+#include <dpsim-models/PSSE/Reader.h>
 
 #ifdef WITH_CIM
 #include <dpsim-models/CIM/Reader.h>
@@ -43,5 +44,6 @@ using PhaseType = CPS::PhaseType;
 #ifdef WITH_CIM
 using CIMReader = CPS::CIM::Reader;
 #endif
+using PSSEReader = CPS::PSSE::Reader;
 using CSVReader = CPS::CSVReader;
 } // namespace DPsim

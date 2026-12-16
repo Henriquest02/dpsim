@@ -5,6 +5,7 @@ set(DPSIMPY_SOURCES
 	SignalComponents.cpp
 	BaseComponents.cpp
 	main.cpp
+	PSSEReader.cpp
 	Utils.cpp
 	Attributes.cpp
 )

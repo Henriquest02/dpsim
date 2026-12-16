@@ -255,6 +255,19 @@ if(WITH_CIM)
 	list(APPEND MODELS_LIBRARIES CIMPP::cimpp)
 endif()
 
+# Native PSS/E RAW + DYR and PSLF DYD reader with PF / SP / DP / EMT builders.
+list(APPEND MODELS_SOURCES
+    PSSE/Reader.cpp
+    PSSE/Validation.cpp
+    PSSE/Report.cpp
+    PSSE/Parser/ParserUtils.cpp
+    PSSE/Parser/RAWParser.cpp
+    PSSE/Parser/DYRParser.cpp
+    PSSE/Parser/DYDParser.cpp
+    PSSE/TopologyBuilder.cpp
+    PSSE/DynamicBuilder.cpp
+)
+
 if(WITH_GRAPHVIZ)
 	list(APPEND MODELS_SOURCES Graph.cpp)
 	list(APPEND MODELS_INCLUDE_DIRS ${GRAPHVIZ_INCLUDE_DIRS})
