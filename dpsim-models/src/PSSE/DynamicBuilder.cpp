@@ -293,9 +293,10 @@ Reader::buildDynamic(const CPS::SystemTopology &pf) const {
     const Complex ref =
         std::polar(std::abs(operatingVoltage), std::arg(operatingVoltage));
     if constexpr (emt) {
-      const Complex peak = ref * RMS3PH_TO_PEAK1PH;
+      // EMT::Ph3::VoltageSource expects line-to-line RMS phasors in V_ref and
+      // applies RMS3PH_TO_PEAK1PH internally in updateVoltage().
       MatrixComp abc(3, 1);
-      abc << peak, peak * SHIFT_TO_PHASE_B, peak * SHIFT_TO_PHASE_C;
+      abc << ref, ref * SHIFT_TO_PHASE_B, ref * SHIFT_TO_PHASE_C;
       source->setParameters(abc, mFrequencyHz);
     } else {
       source->setParameters(ref, 0.0);

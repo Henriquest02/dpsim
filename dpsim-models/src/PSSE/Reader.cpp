@@ -495,10 +495,16 @@ Reader::transformerReferenceWinding(const TransformerData &t) const {
     // Reference the leakage impedance to the higher *nominal* winding base,
     // not the present off-nominal voltage implied by WINDV. The tap belongs
     // to the ideal ratio and must not change the impedance reference side.
-    const double v1 =
-        t.nominal1KV > 0.0 ? t.nominal1KV : effectiveBaseKV(t.fromBus);
-    const double v2 =
-        t.nominal2KV > 0.0 ? t.nominal2KV : effectiveBaseKV(t.toBus);
+    // Under CW=1 and CZ=1 (both on bus voltage bases), PSS/E defines ratios
+    // and impedances on BASKV rather than NOMV1/NOMV2, so bus voltage-base
+    // overrides apply directly.
+    const bool useBusBase = (t.cw == 1 && t.cz == 1);
+    const double v1 = (!useBusBase && t.nominal1KV > 0.0)
+                          ? t.nominal1KV
+                          : effectiveBaseKV(t.fromBus);
+    const double v2 = (!useBusBase && t.nominal2KV > 0.0)
+                          ? t.nominal2KV
+                          : effectiveBaseKV(t.toBus);
     if (!std::isfinite(v1) || v1 <= 0.0 || !std::isfinite(v2) || v2 <= 0.0)
       throw std::runtime_error(
           "PSSE Reader: cannot select transformer reference winding because "
@@ -518,12 +524,15 @@ Reader::transformerImpedanceOhm(const TransformerData &t,
     throw std::runtime_error("PSSE Reader: unsupported transformer CZ code " +
                              std::to_string(t.cz));
 
-  // PSS/E specifies the leakage impedance R1-2/X1-2 on the Winding-1
-  // nominal voltage base (NOMV1; BASKV of bus I when NOMV1=0), independent
-  // of WINDV1/WINDV2 and independent of which side DPSim will use as its
-  // numerical reference winding. Convert to physical ohms on winding 1 first.
-  const double vBase1KV =
-      t.nominal1KV > 0.0 ? t.nominal1KV : effectiveBaseKV(t.fromBus);
+  // PSS/E specifies the leakage impedance R1-2/X1-2 on Winding-1's voltage
+  // base, independent of WINDV1/WINDV2 and independent of which side DPSim
+  // will use as its numerical reference winding. Under CW=1 and CZ=1, both
+  // turns ratios and impedances are on the bus voltage base (BASKV / override);
+  // under CZ=2/3 or CW=3, NOMV1 (falling back to BASKV when NOMV1=0) applies.
+  const bool useBusBase = (t.cw == 1 && t.cz == 1);
+  const double vBase1KV = (!useBusBase && t.nominal1KV > 0.0)
+                              ? t.nominal1KV
+                              : effectiveBaseKV(t.fromBus);
   const double sBaseMVA =
       t.cz == 1 ? mBaseMVA
                 : (t.impedanceBaseMVA > 0.0 ? t.impedanceBaseMVA : mBaseMVA);
@@ -559,8 +568,9 @@ Reader::transformerImpedanceOhm(const TransformerData &t,
     // Transformer can instead use winding 2 as its reference; refer the
     // physical impedance through the nominal rated-voltage ratio. Tap and
     // phase settings remain in the ideal complex ratio, not in this scaling.
-    const double vBase2KV =
-        t.nominal2KV > 0.0 ? t.nominal2KV : effectiveBaseKV(t.toBus);
+    const double vBase2KV = (!useBusBase && t.nominal2KV > 0.0)
+                                ? t.nominal2KV
+                                : effectiveBaseKV(t.toBus);
     if (!std::isfinite(vBase2KV) || vBase2KV <= 0.0)
       throw std::runtime_error(
           "PSSE Reader: invalid Winding-2 nominal/bus voltage base for "

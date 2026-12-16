@@ -556,12 +556,10 @@ int main(int argc, char **argv) {
       neT, CPS::PSSE::TransformerReferenceWinding::Winding1);
   const auto zNeW2 = neTransformer.transformerImpedanceOhm(
       neT, CPS::PSSE::TransformerReferenceWinding::Winding2);
-  const double nominal1KV =
-      neT.nominal1KV > 0.0 ? neT.nominal1KV
-                           : neTransformer.effectiveBaseKV(neT.fromBus);
-  const double nominal2KV =
-      neT.nominal2KV > 0.0 ? neT.nominal2KV
-                           : neTransformer.effectiveBaseKV(neT.toBus);
+  const double nominal1KV = neTransformer.effectiveBaseKV(neT.fromBus);
+  const double nominal2KV = neTransformer.effectiveBaseKV(neT.toBus);
+  assert(std::abs(nominal1KV - 345.0) < 1e-9);
+  assert(std::abs(nominal2KV - 345.0) < 1e-9);
   const double zBaseW1 = nominal1KV * nominal1KV / 100.0;
   const double referralW1ToW2 =
       (nominal2KV / nominal1KV) * (nominal2KV / nominal1KV);
