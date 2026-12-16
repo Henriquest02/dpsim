@@ -1,0 +1,6 @@
+# Additional Python packages used by the notebook templates.
+# DPSim's dpsimpy module must be built and importable from the DPSim environment.
+numpy
+pandas
+matplotlib
+villas-dataprocessing
