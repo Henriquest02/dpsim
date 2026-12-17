@@ -44,45 +44,15 @@ def configure_reader(reader, dpsimpy):
                 "time constants (bus 30 Tq0_t=0.01 s < Tq0_s=0.035 s).",
             )
 
-    # 4) Map EXST1 exciters from the PSLF DYD records using the active
-    #    regulator ceiling VAMAX/VAMIN (p[14]=5.0, p[15]=-5.0; VRMAX/VRMIN are
-    #    unconstrained +/-999 in the PSLF DYD record).
-    for generator in reader.generators:
-        if generator.status != 1:
-            continue
-        exst1 = reader.find_dynamic_model(generator.bus, generator.id, "EXST1")
-        if exst1 is None:
-            continue
-        p = list(exst1.parameters)
-        if len(p) < 16:
-            raise ValueError(
-                f"EXST1 at {generator.bus}/{generator.id} has fewer than 16 parameters."
-            )
-        override = dpsimpy.PSSEExciterStaticOverride()
-        override.Tr = float(p[0])
-        override.Ta = float(p[3])   # TC (lead numerator)
-        override.Tb = float(p[4])   # TB (lag denominator)
-        override.Ka = float(p[5])
-        override.Te = float(p[6])   # TA (regulator lag)
-        override.MaxEfd = float(p[14]) if exst1.source == "DYD" else float(p[7])
-        override.MinEfd = float(p[15]) if exst1.source == "DYD" else float(p[8])
-        override.Kbc = 0.0
-        reader.set_exciter_static(
-            generator.bus,
-            generator.id,
-            override,
-            "EXST1-to-ExciterStatic from PSLF DYD (uses VAMAX/VAMIN limits; "
-            "omits VIMAX/VIMIN and KC/KF/TF feedback paths).",
-        )
-
-    # 5) Map all 10 DYR IEEEST stabilizers directly from the source records
-    #    (exact linear transfer-function mapping to PSS1A).
+    # 4) Map all 10 EXST1 exciters (PSLF DYD, using active regulator limits
+    #    VAMAX/VAMIN = +/-5.0) and all 10 IEEEST stabilizers (DYR) natively.
     map_options = dpsimpy.PSSESourceControllerMapOptions()
-    map_options.use_exciter = False
+    map_options.use_exciter = True
     map_options.use_pss = True
+    map_options.allow_approximate_exciters = True
     reader.map_source_controllers(map_options)
 
-    # 6) Dynamic loads: replaces PSLF WLWSCC load characteristic with native
+    # 5) Dynamic loads: replaces PSLF WLWSCC load characteristic with native
     #    constant-impedance loads parameterized at the solved PF voltage.
     reader.set_dynamic_load_representation(
         dpsimpy.PSSEDynamicLoadRepresentation.ConstantImpedance,
