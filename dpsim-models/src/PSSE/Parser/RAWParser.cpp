@@ -269,8 +269,10 @@ RawCase parseRawFile(const std::string &fileName,
       if (f.size() < 6)
         throw std::runtime_error("Malformed BRANCH record in " + ctx);
       BranchData x;
-      x.fromBus = integer(f[0], ctx);
-      x.toBus = integer(f[1], ctx);
+      const int rawFromBus = integer(f[0], ctx);
+      const int rawToBus = integer(f[1], ctx);
+      x.fromBus = std::abs(rawFromBus);
+      x.toBus = std::abs(rawToBus);
       x.id = f[2];
       x.rPu = number(f[3], ctx);
       x.xPu = number(f[4], ctx);
@@ -304,9 +306,9 @@ RawCase parseRawFile(const std::string &fileName,
       if (f.size() < 12)
         throw std::runtime_error("Malformed TRANSFORMER header in " + ctx);
       TransformerData x;
-      x.fromBus = integer(f[0], ctx);
-      x.toBus = integer(f[1], ctx);
-      x.thirdBus = integer(f[2], ctx);
+      x.fromBus = std::abs(integer(f[0], ctx));
+      x.toBus = std::abs(integer(f[1], ctx));
+      x.thirdBus = std::abs(integer(f[2], ctx));
       x.id = f[3];
       x.cw = integer(f[4], ctx);
       x.cz = integer(f[5], ctx);
@@ -315,10 +317,35 @@ RawCase parseRawFile(const std::string &fileName,
       x.mag2Pu = number(f[8], ctx);
       x.name = f[10];
       x.status = integer(f[11], ctx);
-      if (x.thirdBus != 0)
+      if (x.thirdBus != 0) {
+        if (x.status == 0) {
+          // Out-of-service three-winding transformer: consume its 4 remaining
+          // records (5-line PSS/E block total) and ignore with provenance.
+          std::string skipLine;
+          for (int skip = 0; skip < 4; ++skip) {
+            if (!std::getline(in, skipLine))
+              throw std::runtime_error(
+                  "Incomplete five-record three-winding transformer block in " +
+                  fileName);
+            ++lineNo;
+          }
+          const std::string msg =
+              "Out-of-service three-winding transformer " +
+              std::to_string(x.fromBus) + "-" + std::to_string(x.toBus) + "-" +
+              std::to_string(x.thirdBus) + " ID '" + x.id +
+              "' (STAT=0) skipped during RAW parsing.";
+          diag.warnings.push_back(msg);
+          diag.report.push_back(
+              {"warning", x.fromBus, x.id, "TRANSFORMER_3W",
+               std::to_string(x.fromBus) + "-" + std::to_string(x.toBus) + "-" +
+                   std::to_string(x.thirdBus),
+               "RAW", fileName, lineNo - 4, msg});
+          continue;
+        }
         throw std::runtime_error(
             "Three-winding transformer (K=" + std::to_string(x.thirdBus) +
             ") is not supported by this Reader version; file: " + fileName);
+      }
       const std::size_t transformerLine = lineNo;
       std::string l2, l3, l4;
       if (!std::getline(in, l2) || !std::getline(in, l3) ||

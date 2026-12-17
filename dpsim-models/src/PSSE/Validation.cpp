@@ -137,10 +137,9 @@ void Reader::validate() {
   for (const auto &entry : activeGeneratorsByBus) {
     if (entry.second < 2)
       continue;
-    const auto bus =
-        std::find_if(mBuses.begin(), mBuses.end(),
-                     [&](const BusData &b) { return b.number == entry.first; });
-    if (bus != mBuses.end() && (bus->type == 2 || bus->type == 3)) {
+    const auto busIt = mBusIndex.find(entry.first);
+    if (busIt != mBusIndex.end() &&
+        (mBuses[busIt->second].type == 2 || mBuses[busIt->second].type == 3)) {
       const std::string note =
           "Multiple in-service generators share a PV/slack bus. DPSim PF uses "
           "one voltage-controlling generator; additional machines remain "

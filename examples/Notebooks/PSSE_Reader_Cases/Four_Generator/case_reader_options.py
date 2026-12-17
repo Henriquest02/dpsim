@@ -35,57 +35,22 @@ def configure_reader(reader, dpsimpy):
         "DPsim reduced-order VBR machines do not model PSS/E S1/S12 magnetic saturation.",
     )
 
-    # 5) Map ESST1A exciters directly from the DYR records using PSS/E v33
-    #    parameter order: [UEL, VOS, TR, VIMAX, VIMIN, TC, TB, TC1, TB1, KA,
-    #    TA, VAMAX, VAMIN, VRMAX, VRMIN, KC, KF, TF, KLR, ILR].
-    #    Note: in the TGR variant TC=1.0 s (p[5]) and TB=10.0 s (p[6]); in
-    #    PSSmod/PSSori TC=1.0 s and TB=1.0 s. Because TA=0.0 s (p[10]) in the
-    #    DYR file and DPsim ExciterStatic requires Te > 0, apply the minimal
+    # 5) Map ESST1A exciters and IEEEST stabilizers natively from the DYR records.
+    #    In the TGR variant TC=1.0 s (p[5]) and TB=10.0 s (p[6]); in PSSmod/PSSori
+    #    TC=1.0 s and TB=1.0 s with 4 IEEEST stabilizers. Because TA=0.0 s in the
+    #    source DYR and DPsim ExciterStatic requires Te > 0, apply the minimal
     #    controller numerical regularization minimum_exciter_te_s = 1e-3 s.
-    needs_te_floor = False
-    for generator in reader.generators:
-        if generator.status != 1:
-            continue
-        esst1a = reader.find_dynamic_model(generator.bus, generator.id, "ESST1A")
-        if esst1a is None:
-            continue
-        p = list(esst1a.parameters)
-        if len(p) < 15:
-            raise ValueError(
-                f"ESST1A at {generator.bus}/{generator.id} has fewer than 15 parameters."
-            )
-        override = dpsimpy.PSSEExciterStaticOverride()
-        override.Tr = float(p[2])
-        override.Ta = float(p[5])   # PSS/E ESST1A TC (lead numerator)
-        override.Tb = float(p[6])   # PSS/E ESST1A TB (lag denominator)
-        override.Ka = float(p[9])
-        override.Te = float(p[10])  # PSS/E ESST1A TA (= 0.0 s in source DYR)
-        override.MaxEfd = float(p[13])  # VRMAX
-        override.MinEfd = float(p[14])  # VRMIN
-        override.Kbc = 0.0
-        if override.Te <= 0.0:
-            needs_te_floor = True
-        reader.set_exciter_static(
-            generator.bus,
-            generator.id,
-            override,
-            "ESST1A-to-ExciterStatic from DYR (TC=p[5], TB=p[6], VRMAX/VRMIN; "
-            "second lead-lag TB1=TC1=1, omits UEL/VOS/KC/KF/TF/KLR/ILR).",
-        )
-
-    if needs_te_floor:
-        ctrl_opts = dpsimpy.PSSEControllerNumericalOptions()
-        ctrl_opts.minimum_exciter_te_s = 1e-3
-        reader.set_controller_numerical_options(ctrl_opts)
-
-    # 6) Map IEEEST stabilizers automatically from DYR when present
-    #    (0 in TGR, 4 in PSSmod and PSSori; exact linear transfer-function match).
     map_options = dpsimpy.PSSESourceControllerMapOptions()
-    map_options.use_exciter = False
+    map_options.use_exciter = True
     map_options.use_pss = True
+    map_options.allow_approximate_exciters = True
     reader.map_source_controllers(map_options)
 
-    # 7) Dynamic loads: replaces PSLF WLWSCC load characteristic with native
+    ctrl_opts = dpsimpy.PSSEControllerNumericalOptions()
+    ctrl_opts.minimum_exciter_te_s = 1e-3
+    reader.set_controller_numerical_options(ctrl_opts)
+
+    # 6) Dynamic loads: replaces PSLF WLWSCC load characteristic with native
     #    constant-impedance loads parameterized at the solved PF voltage.
     reader.set_dynamic_load_representation(
         dpsimpy.PSSEDynamicLoadRepresentation.ConstantImpedance,

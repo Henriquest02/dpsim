@@ -23,13 +23,14 @@ executable and does not depend on running another notebook first.
 
 ## Files
 
-- `00_PF_Template.ipynb` — Stage 1 only.
-- `01_SP_Template.ipynb` — Stage 1 plus SP, PF consistency, and a free-form plotting section.
-- `02_DP_Template.ipynb` — Stage 1 plus DP, PF consistency, and a free-form plotting section.
-- `03_EMT_Template.ipynb` — Stage 1 plus EMT, PF consistency, and a free-form plotting section.
+- `00_PF_Template.ipynb` — Stage 1 plus PF voltage/angle summary plots.
+- `01_SP_Template.ipynb` — Stage 1 plus SP simulation (extended logging for buses, machines, branches, and optional fault), PF consistency, and centralized Stage 4 plots.
+- `02_DP_Template.ipynb` — Stage 1 plus DP simulation (extended logging), PF consistency, and centralized Stage 4 plots.
+- `03_EMT_Template.ipynb` — Stage 1 plus EMT simulation (extended logging), PF consistency, and centralized Stage 4 plots.
+- `04_Comparison_Template.ipynb` — Reads the CSV outputs produced by the SP, DP, and EMT notebooks in `logs/` and renders stacked multi-domain comparison plots (one panel per domain, distinct color per bus/generator), COI comparison, cross-domain frequency errors, and fault waveform overlays.
 - `case_reader_options.py` — intentionally empty policy hook for justified, case-specific Reader options.
-- `common/reader_helpers.py` — shared diagnostics, topology summaries, fault-event creation,
-  PF result extraction, and initial-voltage validation.
+- `common/reader_helpers.py` — shared diagnostics, topology summaries, extended dynamic loggers, fault-event creation, run metadata persistence, PF result extraction, and initial-voltage validation.
+- `common/plot_helpers.py` — centralized, case-agnostic plotting and post-processing helpers (scalable distinct color palettes, single-domain and multi-domain overlay suites, COI frequency, fault diagnostics).
 
 ## How to start a new case
 
@@ -100,11 +101,21 @@ Run these notebooks in the DPSim Dev Container/environment where the current
 `dpsimpy` module is built and importable. The templates use the same VILLAS time-series
 reader used by the existing DPSim examples (`villas.dataprocessing.readtools`).
 
-The templates were checked for valid notebook JSON, Python syntax in code cells,
-and consistency with the Python binding names present on the inspected
-`feat/Reader` branch. They have **not** been executed against your local C++ build
-or case files; runtime validation must be done in the Dev Container after copying
-these files into the repository.
+The templates, shared helpers (`common/`), unit tests (`tests/`), and the four
+reference cases in `examples/Notebooks/PSSE_Reader_Cases/` (`3MIB`, `Itaipu`,
+`Four_Generator`, `New_England`) have been validated end-to-end against the
+compiled `dpsimpy` build (PF, SP, DP, EMT, and Comparison notebooks, both with
+and without balanced bus faults).
+
+## Scalability for large grids (100–2000+ buses)
+
+The templates and helpers include built-in safeguards for large networks while keeping small benchmarks (6–39 buses) unchanged:
+
+- **Bounded diagnostics:** `print_reader_diagnostics(reader, max_entries=50, include_source=False)` prints the category counts of `reader.report` and caps displayed non-source entries and warnings so Jupyter never stalls on tens of thousands of `[source]` lines.
+- **Graphviz guard:** `display(system_pf)` (which invokes Graphviz SVG rendering) runs automatically up to `MAX_GRAPHVIZ_BUSES = 50` and is skipped with a message on larger networks, while the text summary (`type`, bus count, component count, and `topology_inventory`) always renders.
+- **Auto-capped branch logging & optional bus subset:** `MAX_BRANCH_LOGS = "auto"` logs all branches and transformers when their combined count is `<= 60` and caps larger grids to 60 (prioritizing elements incident to `FAULT_BUS`). Set `LOG_BUSES = [...]` to restrict bus-voltage logging on very large EMT runs, or `MAX_BRANCH_LOGS = None` to log all branches unconditionally.
+- **Unconnected `IDE=1` buses:** `connected_bus_numbers()` filters loggers, PF tables, and fault validation to buses actually present in the built `SystemTopology`.
+- **Single-step PF:** `PF_TIME_STEP = 1.0`, `PF_FINAL_TIME = 1.0` avoids redundant NRP passes.
 
 ## Local helper tests
 

@@ -1244,6 +1244,8 @@ Reader::mapSourceControllers(const SourceControllerMapOptions &options) {
                "allow_approximate_exciters=true to opt in");
         } else if ((ok = sizeOk(g, m, 12))) {
           // PSS/E v33: TR,VIMAX,VIMIN,TC,TB,KA,TA,VRMAX,VRMIN,KC,KF,TF.
+          // PSLF DYD appends VAMAX/VAMIN at indices 14/15 while leaving
+          // VRMAX/VRMIN unconstrained (+/-999); prefer VAMAX/VAMIN for DYD.
           // ExciterStatic keeps the sensing filter, one lead-lag, regulator gain,
           // regulator lag and output limits; input/error limits and feedback
           // paths KC/KF/TF are omitted and explicitly reported as an approximation.
@@ -1252,8 +1254,13 @@ Reader::mapSourceControllers(const SourceControllerMapOptions &options) {
           o.Tb = p[4]; // TB is the lag denominator
           o.Ka = p[5];
           o.Te = p[6];
-          o.MaxEfd = p[7];
-          o.MinEfd = p[8];
+          if (m.source == "DYD" && p.size() >= 16) {
+            o.MaxEfd = p[14];
+            o.MinEfd = p[15];
+          } else {
+            o.MaxEfd = p[7];
+            o.MinEfd = p[8];
+          }
         }
       } else { // ESST1A
         if (!options.allowApproximateExciters) {
@@ -1261,20 +1268,20 @@ Reader::mapSourceControllers(const SourceControllerMapOptions &options) {
                "ESST1A reduction to ExciterStatic is approximate; set "
                "allow_approximate_exciters=true to opt in");
         } else if ((ok = sizeOk(g, m, 20))) {
-          // PSS/E v33 order used by the source DYR: UEL,VOS,TR,VIMAX,VIMIN,
-          // TB,TC,TB1,TC1,KA,TA,VAMAX,VAMIN,VRMAX,VRMIN,KC,KF,TF,ILR,KLR.
+          // PSS/E v33 ESST1A order: UEL,VOS,TR,VIMAX,VIMIN,TC,TB,TC1,TB1,KA,
+          // TA,VAMAX,VAMIN,VRMAX,VRMIN,KC,KF,TF,KLR,ILR.
           // ExciterStatic can retain the sensing filter, first lead-lag, gain,
           // regulator lag and VR limits. The second lead-lag must be unity;
           // auxiliary inputs, intermediate limits, feedback and field-current
           // limiting are intentionally omitted by this opt-in approximation.
           if (std::abs(p[7] - p[8]) > tol) {
             skip(g, m.model,
-                 "the second ESST1A lead-lag (TB1/TC1) is not unity and cannot "
+                 "the second ESST1A lead-lag (TC1/TB1) is not unity and cannot "
                  "be represented by ExciterStatic");
           } else {
             o.Tr = p[2];
-            o.Ta = p[6]; // TC lead numerator
-            o.Tb = p[5]; // TB lag denominator
+            o.Ta = p[5]; // TC lead numerator
+            o.Tb = p[6]; // TB lag denominator
             o.Ka = p[9];
             o.Te = p[10];
             o.MaxEfd = p[13];

@@ -527,33 +527,35 @@ Reader::buildDynamic(const CPS::SystemTopology &pf) const {
     double machineBaseMVA = machineModel->modelBaseMVA;
     if (!(machineBaseMVA > 0.0)) {
       // A DYR record may win parameter resolution while a matching DYD record
-      // carries the machine MVA base (mva=...). Reuse only the DYD metadata that
-      // survives the same explicit out-of-service masking used by
-      // dynamicModelsForGenerator(); never revive an inactive DYD declaration.
-      const std::string modelName = normalizeId(machineModel->model);
-      bool explicitlyOutOfService = false;
-      for (const auto &dyd : mDydModels) {
-        if (dyd.bus == g.bus && normalizeId(dyd.id) == normalizeId(g.id) &&
-            normalizeId(dyd.model) == modelName && !dyd.inService) {
-          explicitlyOutOfService = true;
-          break;
+      // carries the machine MVA base (mva=...). Use the pre-built mDydByMachine
+      // index (O(1) lookup) and apply the same explicit out-of-service masking
+      // used by dynamicModelsForGenerator(); never revive an inactive DYD copy.
+      const auto dydIt = mDydByMachine.find(key);
+      if (dydIt != mDydByMachine.end()) {
+        const std::string modelName = normalizeId(machineModel->model);
+        bool explicitlyOutOfService = false;
+        for (const auto idx : dydIt->second) {
+          const auto &dyd = mDydModels[idx];
+          if (normalizeId(dyd.model) == modelName && !dyd.inService) {
+            explicitlyOutOfService = true;
+            break;
+          }
         }
-      }
-      if (!explicitlyOutOfService) {
-        const DydModelData *matchingDyd = nullptr;
-        for (const auto &dyd : mDydModels) {
-          if (!dyd.inService || dyd.bus != g.bus ||
-              normalizeId(dyd.id) != normalizeId(g.id) ||
-              normalizeId(dyd.model) != modelName)
-            continue;
-          if (matchingDyd)
-            fail("multiple active DYD metadata records for " +
-                 label(g.bus, g.id) + " model " + modelName +
-                 "; resolve the duplicate before selecting a machine MVA base");
-          matchingDyd = &dyd;
+        if (!explicitlyOutOfService) {
+          const DydModelData *matchingDyd = nullptr;
+          for (const auto idx : dydIt->second) {
+            const auto &dyd = mDydModels[idx];
+            if (!dyd.inService || normalizeId(dyd.model) != modelName)
+              continue;
+            if (matchingDyd)
+              fail("multiple active DYD metadata records for " +
+                   label(g.bus, g.id) + " model " + modelName +
+                   "; resolve the duplicate before selecting a machine MVA base");
+            matchingDyd = &dyd;
+          }
+          if (matchingDyd && matchingDyd->modelBaseMVA > 0.0)
+            machineBaseMVA = matchingDyd->modelBaseMVA;
         }
-        if (matchingDyd && matchingDyd->modelBaseMVA > 0.0)
-          machineBaseMVA = matchingDyd->modelBaseMVA;
       }
     }
     if (!(machineBaseMVA > 0.0))

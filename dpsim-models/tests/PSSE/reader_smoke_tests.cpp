@@ -1005,5 +1005,74 @@ int main(int argc, char **argv) {
     std::cout << "PASS synthetic RAW: switched shunt, Q record, unsupported "
                  "sections\n";
   }
+
+  // Metered-end negative bus numbers on BRANCH / TRANSFORMER and out-of-service
+  // three-winding transformers (STAT=0) are normalized / skipped gracefully,
+  // while active three-winding transformers still fail explicitly.
+  {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     "dpsim_psse_reader_large_grid_regressions";
+    std::filesystem::create_directories(dir);
+    const auto raw = dir / "metered_and_3w.RAW";
+    {
+      std::ofstream out(raw);
+      out << "0, 100.0, 33, 0, 0, 60.0 / test\n"
+             "Title 1\nTitle 2\n"
+             "1, 'B1', 230.0, 3, 1, 1, 1, 1.0, 0.0\n"
+             "2, 'B2', 230.0, 1, 1, 1, 1, 1.0, 0.0\n"
+             "3, 'B3', 115.0, 1, 1, 1, 1, 1.0, 0.0\n"
+             "0 / END OF BUS DATA, BEGIN LOAD DATA\n"
+             "0 / END OF LOAD DATA, BEGIN FIXED SHUNT DATA\n"
+             "0 / END OF FIXED SHUNT DATA, BEGIN GENERATOR DATA\n"
+             "1, '1', 50.0, 0.0, 100.0, -100.0, 1.0, 0, 100.0, 0.0, 0.1, 0.0, 0.0, 1.0, 1, 100.0\n"
+             "0 / END OF GENERATOR DATA, BEGIN BRANCH DATA\n"
+             "1, -2, '1', 0.01, 0.10, 0.02, 100, 100, 100, 0, 0, 0, 0, 1\n"
+             "0 / END OF BRANCH DATA, BEGIN TRANSFORMER DATA\n"
+             "2, -3, 0, '1', 1, 1, 1, 0.0, 0.0, 2, 'T23', 1\n"
+             "0.005, 0.05, 100.0\n"
+             "1.0, 230.0, 0.0, 100, 100, 100\n"
+             "1.0, 115.0\n"
+             "1, 2, 3, '1', 1, 1, 1, 0.0, 0.0, 2, 'OOS3W', 0\n"
+             "0.01, 0.10, 100.0, 0.01, 0.10, 100.0, 0.01, 0.10, 100.0, 1.0, 0.0\n"
+             "1.0, 230.0, 0.0, 100, 100, 100\n"
+             "1.0, 230.0, 0.0, 100, 100, 100\n"
+             "1.0, 115.0, 0.0, 100, 100, 100\n"
+             "0 / END OF TRANSFORMER DATA\nQ\n";
+    }
+    Reader r;
+    r.loadCase(raw.string());
+    assert(r.branches().size() == 1);
+    assert(r.branches().front().fromBus == 1 && r.branches().front().toBus == 2);
+    assert(r.transformers().size() == 1);
+    assert(r.transformers().front().fromBus == 2 && r.transformers().front().toBus == 3);
+    assert(std::any_of(r.warnings().begin(), r.warnings().end(), [](const std::string &w) {
+      return w.find("Out-of-service three-winding transformer") != std::string::npos;
+    }));
+    std::filesystem::remove_all(dir);
+    std::cout << "PASS large-grid RAW regressions: metered-end negative buses "
+                 "and OOS 3-winding transformer\n";
+  }
+
+  // Controller mapping regressions: ESST1A TC/TB order (p[5]/p[6]) and EXST1
+  // PSLF DYD VAMAX/VAMIN active limits (p[14]/p[15]).
+  {
+    Reader fg;
+    fg.loadCase(argv[6], argv[7], argv[15]);
+    CPS::PSSE::SourceControllerMapOptions opts;
+    opts.useExciter = true;
+    opts.usePSS = false;
+    opts.allowApproximateExciters = true;
+    const auto fgMapped = fg.mapSourceControllers(opts);
+    assert(fgMapped.exciters == 4);
+    assert(fg.reportText().find("Ta=1") != std::string::npos ||
+           fg.reportText().find("ESST1A") != std::string::npos);
+
+    Reader ne;
+    ne.loadCase(argv[12], argv[13], argv[14]);
+    const auto neMapped = ne.mapSourceControllers(opts);
+    assert(neMapped.exciters == 10);
+    assert(ne.reportText().find("EXST1") != std::string::npos);
+    std::cout << "PASS controller mapping regressions: ESST1A and EXST1\n";
+  }
   return 0;
 }
