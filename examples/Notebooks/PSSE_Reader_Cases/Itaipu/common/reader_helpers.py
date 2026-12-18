@@ -19,7 +19,24 @@ import numpy as np
 import pandas as pd
 
 
+DEFAULT_AUTO_MAX_BUS_LOGS = 100
+DEFAULT_AUTO_MAX_GEN_LOGS = 50
 DEFAULT_AUTO_MAX_BRANCH_LOGS = 60
+
+
+def _resolve_auto_cap(
+    value: int | str | None, default_cap: int, param_name: str
+) -> int | None:
+    if isinstance(value, str):
+        if value.strip().lower() == "auto":
+            return default_cap
+        raise ValueError(
+            f"Invalid {param_name}={value!r}. "
+            "Use 'auto', None, or a non-negative integer."
+        )
+    if value is None:
+        return None
+    return max(0, int(value))
 
 
 def validate_input_paths(
@@ -273,11 +290,21 @@ def connected_bus_numbers(
 
 
 def attach_bus_voltage_logs(
-    logger: Any, reader: Any, system: Any, dpsimpy: Any
+    logger: Any,
+    reader: Any,
+    system: Any,
+    dpsimpy: Any,
+    log_buses: Iterable[int] | None = None,
 ) -> list[int]:
-    """Log the voltage attribute of every connected active RAW bus."""
+    """Log the voltage attribute of connected active RAW buses."""
+    connected = connected_bus_numbers(reader, system, dpsimpy)
+    if log_buses is not None:
+        requested = {int(b) for b in log_buses}
+        target = [b for b in connected if b in requested]
+    else:
+        target = connected
     logged_buses: list[int] = []
-    for number in connected_bus_numbers(reader, system, dpsimpy):
+    for number in target:
         node = system.node(_node_name(dpsimpy, number))
         logger.log_attribute(f"v_bus{number}", "v", node)
         logged_buses.append(number)
@@ -285,10 +312,14 @@ def attach_bus_voltage_logs(
 
 
 def dynamic_generators(
-    reader: Any, system: Any, dpsimpy: Any
+    reader: Any,
+    system: Any,
+    dpsimpy: Any,
+    comps_by_name: dict[str, Any] | None = None,
 ) -> list[tuple[Any, Any]]:
     """Return `(generator_record, component)` pairs for dynamic machines."""
-    comps_by_name = {comp.name(): comp for comp in system.components}
+    if comps_by_name is None:
+        comps_by_name = {comp.name(): comp for comp in system.components}
     pairs: list[tuple[Any, Any]] = []
     for gen in sorted(
         reader.generators,
@@ -305,6 +336,68 @@ def dynamic_generators(
     return pairs
 
 
+def _select_bus_subset(
+    reader: Any,
+    connected_buses: list[int],
+    cap: int,
+    fault_bus: int | None,
+) -> list[int]:
+    """Select up to `cap` buses prioritizing fault area + generators."""
+    if cap <= 0:
+        return []
+    connected_set = set(connected_buses)
+    chosen: list[int] = []
+    seen: set[int] = set()
+
+    def _add(bus_no: int) -> None:
+        if (
+            bus_no in connected_set
+            and bus_no not in seen
+            and len(chosen) < cap
+        ):
+            seen.add(bus_no)
+            chosen.append(bus_no)
+
+    if fault_bus is not None:
+        fb = int(fault_bus)
+        _add(fb)
+        for br in getattr(reader, "branches", ()):
+            if getattr(br, "status", 1) != 1:
+                continue
+            u, v = int(br.from_bus), int(br.to_bus)
+            if u == fb:
+                _add(v)
+            elif v == fb:
+                _add(u)
+        for tr in getattr(reader, "transformers", ()):
+            if getattr(tr, "status", 1) != 1:
+                continue
+            u, v = int(tr.from_bus), int(tr.to_bus)
+            if u == fb:
+                _add(v)
+            elif v == fb:
+                _add(u)
+
+    for gen in sorted(
+        getattr(reader, "generators", ()),
+        key=lambda g: (
+            -float(getattr(g, "mbase_mva", 0.0)),
+            int(g.bus),
+        ),
+    ):
+        if getattr(gen, "status", 1) == 1:
+            _add(int(gen.bus))
+
+    remaining = [b for b in connected_buses if b not in seen]
+    slots = cap - len(chosen)
+    if slots > 0 and remaining:
+        idx = np.linspace(0, len(remaining) - 1, min(slots, len(remaining)))
+        for pos in np.unique(np.round(idx).astype(int)):
+            _add(remaining[int(pos)])
+
+    return sorted(chosen)
+
+
 def attach_dynamic_logs(
     logger: Any,
     reader: Any,
@@ -316,19 +409,24 @@ def attach_dynamic_logs(
     max_branch_logs: int | str | None = "auto",
     log_buses: Iterable[int] | None = None,
     fault_bus: int | None = None,
+    max_bus_logs: int | str | None = "auto",
+    max_gen_logs: int | str | None = "auto",
 ) -> dict[str, list[str]]:
     """Log bus voltages, machine states/currents, branches, and fault current.
 
     Designed to scale cleanly from small benchmarks (3MIB, Itaipu, Four
-    Generator) to medium and large grids (IEEE 39-Bus and 100-2000+ buses):
+    Generator, IEEE 39-Bus) to very large grids (10k-70k+ buses):
     - Only connected active buses present in `system` are logged (unconnected
       `IDE=1` buses are skipped safely).
-    - Pass `log_buses` to restrict voltage logging to a bus subset on very
-      large grids (especially in EMT).
+    - `max_bus_logs="auto"` logs all buses up to 100 and caps larger grids
+      (prioritizing `fault_bus`, neighbors, and generator buses). Pass
+      `log_buses=[...]` to select an exact subset or `max_bus_logs=None` for
+      all buses unconditionally.
+    - `max_gen_logs="auto"` logs all dynamic machines up to 50 and caps larger
+      grids (prioritizing machines near `fault_bus` and largest `mbase_mva`).
     - `max_branch_logs="auto"` logs all branches and transformers when their
       combined count is `<= 60`, and caps larger grids to `60` (prioritizing
-      elements incident to `fault_bus`). Set `max_branch_logs=None` to log all
-      unconditionally.
+      elements incident to `fault_bus`).
     """
     logged: dict[str, list[str]] = {
         "buses": [],
@@ -338,13 +436,31 @@ def attach_dynamic_logs(
         "fault": [],
     }
 
-    # 1) Connected active bus voltages (optionally restricted to `log_buses`)
+    # 1) Connected active bus voltages (explicit subset or auto-capped)
     connected_buses = connected_bus_numbers(reader, system, dpsimpy)
     if log_buses is not None:
         requested = {int(b) for b in log_buses}
         target_buses = [b for b in connected_buses if b in requested]
     else:
-        target_buses = connected_buses
+        bus_cap = _resolve_auto_cap(
+            max_bus_logs, DEFAULT_AUTO_MAX_BUS_LOGS, "max_bus_logs"
+        )
+        if bus_cap is not None and len(connected_buses) > bus_cap:
+            target_buses = _select_bus_subset(
+                reader, connected_buses, bus_cap, fault_bus
+            )
+            fb_note = (
+                f" (prioritizing Bus {int(fault_bus)} + generators)."
+                if fault_bus is not None
+                else " (prioritizing generator buses)."
+            )
+            print(
+                f"attach_dynamic_logs: capping bus-voltage logs to "
+                f"{len(target_buses)} of {len(connected_buses)} connected "
+                f"buses{fb_note}"
+            )
+        else:
+            target_buses = connected_buses
 
     for number in target_buses:
         node = system.node(_node_name(dpsimpy, number))
@@ -352,7 +468,15 @@ def attach_dynamic_logs(
         logger.log_attribute(col, "v", node)
         logged["buses"].append(col)
 
-    comps_by_name = {comp.name(): comp for comp in system.components}
+    has_component_lookup = callable(getattr(system, "component", None))
+    large_component_list = len(system.components) > 500
+    comps_by_name: dict[str, Any] | None = None
+
+    def _get_comps_by_name() -> dict[str, Any]:
+        nonlocal comps_by_name
+        if comps_by_name is None:
+            comps_by_name = {comp.name(): comp for comp in system.components}
+        return comps_by_name
 
     # 2) Dynamic synchronous machines: terminal V/I and internal states
     machine_attrs = (
@@ -364,14 +488,105 @@ def attach_dynamic_logs(
         ("Ef_gen", "Ef"),
         ("dl_gen", "delta"),
     )
-    for gen, comp in dynamic_generators(reader, system, dpsimpy):
+    gen_cap = _resolve_auto_cap(
+        max_gen_logs, DEFAULT_AUTO_MAX_GEN_LOGS, "max_gen_logs"
+    )
+    fb = int(fault_bus) if fault_bus is not None else None
+    active_gens = [
+        gen for gen in reader.generators if getattr(gen, "status", 1) == 1
+    ]
+    dyn_gens: list[tuple[Any, Any]] = []
+    if (
+        gen_cap is not None
+        and has_component_lookup
+        and large_component_list
+        and len(active_gens) > gen_cap
+    ):
+        ranked_gens = sorted(
+            active_gens,
+            key=lambda g: (
+                0 if (fb is not None and int(g.bus) == fb) else 1,
+                -float(getattr(g, "mbase_mva", 0.0)),
+                int(g.bus),
+                safe_signal_token(g.id),
+            ),
+        )
+        max_misses = max(200, 4 * gen_cap)
+        misses = 0
+        fallback_needed = False
+        for gen in ranked_gens:
+            if len(dyn_gens) >= gen_cap:
+                break
+            comp_name = dpsimpy.PSSEReader.generator_name(
+                int(gen.bus), str(gen.id)
+            )
+            comp = system.component(comp_name)
+            if comp is not None:
+                dyn_gens.append((gen, comp))
+            else:
+                misses += 1
+                if misses >= max_misses:
+                    fallback_needed = True
+                    break
+        if fallback_needed:
+            dyn_gens = dynamic_generators(
+                reader, system, dpsimpy, comps_by_name=_get_comps_by_name()
+            )
+        else:
+            dyn_gens.sort(
+                key=lambda pair: (
+                    int(pair[0].bus), safe_signal_token(pair[0].id)
+                )
+            )
+            if len(dyn_gens) == gen_cap:
+                print(
+                    f"attach_dynamic_logs: capping dynamic-generator logs to "
+                    f"{len(dyn_gens)} of {len(active_gens)} active machines."
+                )
+    else:
+        dyn_gens = dynamic_generators(
+            reader, system, dpsimpy, comps_by_name=_get_comps_by_name()
+        )
+
+    if gen_cap is not None and len(dyn_gens) > gen_cap:
+        ranked = sorted(
+            dyn_gens,
+            key=lambda pair: (
+                0 if (fb is not None and int(pair[0].bus) == fb) else 1,
+                -float(getattr(pair[0], "mbase_mva", 0.0)),
+                int(pair[0].bus),
+                safe_signal_token(pair[0].id),
+            ),
+        )[:gen_cap]
+        ranked.sort(
+            key=lambda pair: (
+                int(pair[0].bus), safe_signal_token(pair[0].id)
+            )
+        )
+        print(
+            f"attach_dynamic_logs: capping dynamic-generator logs to "
+            f"{len(ranked)} of {len(dyn_gens)} machines."
+        )
+        dyn_gens = ranked
+
+    trstab_attrs = (
+        ("v_gen", "v_intf"),
+        ("i_gen", "i_intf"),
+        ("wr_gen", "w_r"),
+        ("Pe_gen", "P_elec"),
+        ("Pm_gen", "P_mech"),
+        ("dl_gen", "delta_r"),
+    )
+    for gen, comp in dyn_gens:
         key = generator_signal_key(gen.bus, gen.id)
-        for prefix, attr in machine_attrs:
+        is_trstab = "TrStab" in type(comp).__name__
+        attrs = trstab_attrs if is_trstab else machine_attrs
+        for prefix, attr in attrs:
             logger.log_attribute(f"{prefix}_{key}", attr, comp)
         logged["generators"].append(key)
 
     # 3 & 4) Branches and two-winding transformers with auto-capping
-    branch_items: list[tuple[str, str, str, Any, tuple[int, int]]] = []
+    branch_candidates: list[tuple[str, str, str, str, tuple[int, int]]] = []
     if log_branches:
         for br in sorted(
             reader.branches,
@@ -384,13 +599,11 @@ def attach_dynamic_logs(
             comp_name = dpsimpy.PSSEReader.branch_name(
                 int(br.from_bus), int(br.to_bus), str(br.id)
             )
-            comp = comps_by_name.get(comp_name)
-            if comp is not None:
-                key = branch_signal_key(br.from_bus, br.to_bus, br.id)
-                ends = (int(br.from_bus), int(br.to_bus))
-                branch_items.append(
-                    ("branches", f"i_br_{key}", key, comp, ends)
-                )
+            key = branch_signal_key(br.from_bus, br.to_bus, br.id)
+            ends = (int(br.from_bus), int(br.to_bus))
+            branch_candidates.append(
+                ("branches", f"i_br_{key}", key, comp_name, ends)
+            )
 
     if log_transformers:
         for tr in sorted(
@@ -404,42 +617,57 @@ def attach_dynamic_logs(
             comp_name = dpsimpy.PSSEReader.transformer_name(
                 int(tr.from_bus), int(tr.to_bus), str(tr.id)
             )
-            comp = comps_by_name.get(comp_name)
-            if comp is not None:
-                key = branch_signal_key(tr.from_bus, tr.to_bus, tr.id)
-                ends = (int(tr.from_bus), int(tr.to_bus))
-                branch_items.append(
-                    ("transformers", f"i_tr_{key}", key, comp, ends)
-                )
-
-    cap: int | None
-    if isinstance(max_branch_logs, str):
-        if max_branch_logs.strip().lower() == "auto":
-            cap = DEFAULT_AUTO_MAX_BRANCH_LOGS
-        else:
-            raise ValueError(
-                f"Invalid max_branch_logs={max_branch_logs!r}. "
-                "Use 'auto', None, or a non-negative integer."
+            key = branch_signal_key(tr.from_bus, tr.to_bus, tr.id)
+            ends = (int(tr.from_bus), int(tr.to_bus))
+            branch_candidates.append(
+                ("transformers", f"i_tr_{key}", key, comp_name, ends)
             )
-    elif max_branch_logs is None:
-        cap = None
-    else:
-        cap = max(0, int(max_branch_logs))
 
-    if cap is not None and len(branch_items) > cap:
-        if fault_bus is not None:
-            fb = int(fault_bus)
-            branch_items.sort(key=lambda item: 0 if fb in item[4] else 1)
-        suffix = (
-            f" (prioritizing Bus {int(fault_bus)})."
-            if fault_bus is not None
-            else "."
-        )
-        print(
-            f"attach_dynamic_logs: capping branch/transformer current logs to "
-            f"{cap} of {len(branch_items)} active elements{suffix}"
-        )
-        branch_items = branch_items[:cap]
+    cap = _resolve_auto_cap(
+        max_branch_logs, DEFAULT_AUTO_MAX_BRANCH_LOGS, "max_branch_logs"
+    )
+    branch_items: list[tuple[str, str, str, Any, tuple[int, int]]] = []
+    if (
+        cap is not None
+        and has_component_lookup
+        and large_component_list
+        and comps_by_name is None
+        and len(branch_candidates) > cap
+    ):
+        if fb is not None:
+            branch_candidates.sort(key=lambda item: 0 if fb in item[4] else 1)
+        for bucket, col_name, key, comp_name, ends in branch_candidates:
+            if len(branch_items) >= cap:
+                break
+            comp = system.component(comp_name)
+            if comp is not None:
+                branch_items.append((bucket, col_name, key, comp, ends))
+        if len(branch_items) == cap:
+            suffix = (
+                f" (prioritizing Bus {fb})." if fb is not None else "."
+            )
+            print(
+                f"attach_dynamic_logs: capping branch/transformer current "
+                f"logs to {cap} of {len(branch_candidates)} active "
+                f"elements{suffix}"
+            )
+    elif branch_candidates:
+        comp_map = _get_comps_by_name()
+        for bucket, col_name, key, comp_name, ends in branch_candidates:
+            comp = comp_map.get(comp_name)
+            if comp is not None:
+                branch_items.append((bucket, col_name, key, comp, ends))
+        if cap is not None and len(branch_items) > cap:
+            if fb is not None:
+                branch_items.sort(key=lambda item: 0 if fb in item[4] else 1)
+            suffix = (
+                f" (prioritizing Bus {fb})." if fb is not None else "."
+            )
+            print(
+                f"attach_dynamic_logs: capping branch/transformer current "
+                f"logs to {cap} of {len(branch_items)} active elements{suffix}"
+            )
+            branch_items = branch_items[:cap]
 
     for bucket, col_name, key, comp, _ in branch_items:
         logger.log_attribute(col_name, "i_intf", comp)

@@ -24,6 +24,8 @@ from common.plot_helpers import (  # pyright: ignore[reportMissingImports]
 )
 from common.reader_helpers import (  # pyright: ignore[reportMissingImports]
     DEFAULT_AUTO_MAX_BRANCH_LOGS,
+    DEFAULT_AUTO_MAX_BUS_LOGS,
+    DEFAULT_AUTO_MAX_GEN_LOGS,
     attach_bus_voltage_logs,
     attach_dynamic_logs,
     branch_signal_key,
@@ -530,6 +532,54 @@ class ReaderHelperTests(unittest.TestCase):
         self.assertIn("94_95_1", logged["branches"])
         self.assertIn("95_96_1", logged["branches"])
         self.assertIn("prioritizing Bus 95", buf.getvalue())
+
+    def test_auto_bus_and_gen_log_caps_scale_for_large_grids(self):
+        n_buses = 200
+        n_gens = 70
+        buses = [
+            SimpleNamespace(
+                number=i, name=f"B{i}", type=1, vm_pu=1.0, va_deg=0.0
+            )
+            for i in range(1, n_buses + 1)
+        ]
+        gens = [
+            SimpleNamespace(bus=i, id="1", status=1, mbase_mva=100.0 + i)
+            for i in range(1, n_gens + 1)
+        ]
+        branches = [
+            SimpleNamespace(from_bus=i, to_bus=i + 1, id="1", status=1)
+            for i in range(1, n_buses)
+        ]
+        nodes = {
+            f"Bus_{i}": FakeNode(230e3 + 0j) for i in range(1, n_buses + 1)
+        }
+        components = [FakeComponent(f"PSSE_GEN_{g.bus}_1") for g in gens] + [
+            FakeComponent(f"PSSE_BRANCH_{b.from_bus}_{b.to_bus}_1")
+            for b in branches
+        ]
+        big_reader = SimpleNamespace(
+            buses=buses, generators=gens, branches=branches, transformers=[]
+        )
+        system = FakeSystem(nodes, components=components)
+        logger = FakeLogger()
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            logged = attach_dynamic_logs(
+                logger,
+                big_reader,
+                system,
+                FakeDPSim,
+                max_bus_logs="auto",
+                max_gen_logs="auto",
+                max_branch_logs="auto",
+                fault_bus=150,
+            )
+        self.assertEqual(len(logged["buses"]), DEFAULT_AUTO_MAX_BUS_LOGS)
+        self.assertIn("v_bus150", logged["buses"])
+        self.assertIn("v_bus149", logged["buses"])
+        self.assertIn("v_bus151", logged["buses"])
+        self.assertEqual(len(logged["generators"]), DEFAULT_AUTO_MAX_GEN_LOGS)
+        self.assertIn("70_1", logged["generators"])  # largest MVA retained
 
 
 if __name__ == "__main__":

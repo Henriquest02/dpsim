@@ -954,6 +954,57 @@ def _plot_fault_diagnostics(
         plt.show()
 
 
+def _select_bus_curves(
+    reader: Any,
+    domain_data: Sequence[tuple[str, Any]],
+    logged_buses: list[int],
+    *,
+    fault_bus: int | None = None,
+    max_bus_curves: int | None = 50,
+) -> list[int]:
+    """Bound bus curves on large grids, prioritizing fault + peak |ΔV|."""
+    if max_bus_curves is None or len(logged_buses) <= max_bus_curves:
+        return logged_buses
+    ref_dom, ref_ts = domain_data[0]
+    scored = []
+    for bus in logged_buses:
+        _, v_pu = bus_voltage_pu(ref_ts, ref_dom, reader, bus)
+        excursion = (
+            float(np.nanmax(np.abs(v_pu - v_pu[0]))) if len(v_pu) else 0.0
+        )
+        is_fault = (
+            1 if (fault_bus is not None and bus == int(fault_bus)) else 0
+        )
+        scored.append((is_fault, excursion, -bus, bus))
+    scored.sort(reverse=True)
+    return sorted(item[3] for item in scored[:max_bus_curves])
+
+
+def _select_gen_curves(
+    reader: Any,
+    domain_data: Sequence[tuple[str, Any]],
+    gens: list[Any],
+    *,
+    max_gen_curves: int | None = 30,
+) -> list[Any]:
+    """Bound generator curves on large grids by peak |Δf| excursion."""
+    if max_gen_curves is None or len(gens) <= max_gen_curves:
+        return gens
+    ref_dom, ref_ts = domain_data[0]
+    f_nom = float(reader.frequency_hz)
+    scored = []
+    for gen in gens:
+        _, f_hz = generator_frequency_hz(ref_ts, reader, gen)
+        excursion = (
+            float(np.nanmax(np.abs(f_hz - f_nom))) if len(f_hz) else 0.0
+        )
+        scored.append((excursion, -int(gen.bus), gen))
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    selected = [item[2] for item in scored[:max_gen_curves]]
+    selected.sort(key=lambda g: (int(g.bus), safe_signal_token(g.id)))
+    return selected
+
+
 def plot_domain_suite(
     reader: Any,
     domain: str,
@@ -964,6 +1015,8 @@ def plot_domain_suite(
     max_branch_curves: int = 12,
     dt_backshift: float = 50e-6,
     show_backshift: bool = False,
+    max_bus_curves: int | None = 50,
+    max_gen_curves: int | None = 30,
 ) -> None:
     """Standard single-domain Stage 4 plot suite for SP, DP, or EMT.
 
@@ -975,7 +1028,20 @@ def plot_domain_suite(
     dom = str(domain).upper()
     domain_data = [(dom, ts_data)]
     buses = active_bus_numbers(reader)
-    gens = logged_dynamic_generators(reader, ts_data)
+    all_gens = logged_dynamic_generators(reader, ts_data)
+    fault_bus = (
+        fault_info.get("fault_bus")
+        if (fault_info and fault_info.get("run_fault"))
+        else None
+    )
+    gens = _select_gen_curves(
+        reader, domain_data, all_gens, max_gen_curves=max_gen_curves
+    )
+    gen_suffix = (
+        f" (top {len(gens)} of {len(all_gens)})"
+        if len(gens) < len(all_gens)
+        else ""
+    )
     multi = _multi_id_generator_buses(gens)
 
     def gen_lbl(g: Any) -> str:
@@ -983,10 +1049,24 @@ def plot_domain_suite(
 
     f_nom = float(reader.frequency_hz)
 
-    # 1) Bus voltage magnitudes (all buses, distinct colors)
-    logged_buses = [b for b in buses if has_signal(ts_data, dom, f"v_bus{b}")]
+    # 1) Bus voltage magnitudes (all buses <= 50; top-N by |ΔV| on huge grids)
+    all_logged_buses = [
+        b for b in buses if has_signal(ts_data, dom, f"v_bus{b}")
+    ]
+    logged_buses = _select_bus_curves(
+        reader,
+        domain_data,
+        all_logged_buses,
+        fault_bus=fault_bus,
+        max_bus_curves=max_bus_curves,
+    )
+    bus_suffix = (
+        f" (top {len(logged_buses)} of {len(all_logged_buses)})"
+        if len(logged_buses) < len(all_logged_buses)
+        else ""
+    )
     overlay_by_domain(
-        f"Bus voltage magnitudes — {dom}",
+        f"Bus voltage magnitudes{bus_suffix} — {dom}",
         "|V| (pu, L-L RMS)",
         lambda ts, d, b: bus_voltage_pu(ts, d, reader, b),
         logged_buses,
@@ -1001,7 +1081,7 @@ def plot_domain_suite(
     # 2) Nodal voltage angles (SP/DP) or Phase-A voltage waveforms (EMT)
     if dom in {"SP", "DP"}:
         overlay_by_domain(
-            f"Bus voltage angles — {dom}",
+            f"Bus voltage angles{bus_suffix} — {dom}",
             "Angle (deg)",
             lambda ts, d, b: bus_voltage_angle_deg(ts, d, b),
             logged_buses,
@@ -1013,7 +1093,7 @@ def plot_domain_suite(
         )
     elif dom == "EMT" and logged_buses:
         overlay_by_domain(
-            "Phase-A instantaneous bus voltages — EMT",
+            f"Phase-A instantaneous bus voltages{bus_suffix} — EMT",
             "v_a (kV peak)",
             lambda ts, d, b: bus_phase_a_waveform_kv(ts, d, b, f_nom=f_nom),
             logged_buses,
@@ -1025,9 +1105,9 @@ def plot_domain_suite(
         )
 
     if gens:
-        # 3) Generator rotor frequencies + COI
+        # 3) Generator rotor frequencies + COI (COI uses all logged generators)
         overlay_by_domain(
-            f"Generator rotor frequencies — {dom}",
+            f"Generator rotor frequencies{gen_suffix} — {dom}",
             "Frequency (Hz)",
             lambda ts, d, g: generator_frequency_hz(ts, reader, g),
             gens,
@@ -1038,7 +1118,9 @@ def plot_domain_suite(
             ref_line=f_nom,
             legend_title="Generator",
         )
-        _plot_coi_comparison(reader, domain_data, gens, fault_info=fault_info)
+        _plot_coi_comparison(
+            reader, domain_data, all_gens, fault_info=fault_info
+        )
 
         # 4) Rotor angles (relative to reference machine when >= 2 generators)
         if len(gens) >= 2:
@@ -1231,6 +1313,8 @@ def plot_domain_comparison_suite(
     max_branch_curves: int = 12,
     dt_wave: float = 50e-6,
     show_backshift: bool = True,
+    max_bus_curves: int | None = 50,
+    max_gen_curves: int | None = 30,
 ) -> None:
     """Multi-domain comparison suite (1 panel per domain, color per bus/gen).
 
@@ -1241,23 +1325,48 @@ def plot_domain_comparison_suite(
         return
 
     avail_domains = tuple(d.upper() for d, _ in domain_data)
+    fault_bus = (
+        fault_info.get("fault_bus")
+        if (fault_info and fault_info.get("run_fault"))
+        else None
+    )
     buses = active_bus_numbers(reader)
-    logged_buses = [
+    all_logged_buses = [
         b for b in buses
         if all(has_signal(ts, dom, f"v_bus{b}") for dom, ts in domain_data)
     ]
+    logged_buses = _select_bus_curves(
+        reader,
+        domain_data,
+        all_logged_buses,
+        fault_bus=fault_bus,
+        max_bus_curves=max_bus_curves,
+    )
+    bus_suffix = (
+        f" (top {len(logged_buses)} of {len(all_logged_buses)})"
+        if len(logged_buses) < len(all_logged_buses)
+        else ""
+    )
 
     # Intersect logged dynamic generators across loaded domains
-    gens = logged_dynamic_generators(reader, domain_data[0][1])
+    all_gens = logged_dynamic_generators(reader, domain_data[0][1])
     for _, ts in domain_data[1:]:
         keys_here = {
             generator_signal_key(g.bus, g.id)
             for g in logged_dynamic_generators(reader, ts)
         }
-        gens = [
-            g for g in gens
+        all_gens = [
+            g for g in all_gens
             if generator_signal_key(g.bus, g.id) in keys_here
         ]
+    gens = _select_gen_curves(
+        reader, domain_data, all_gens, max_gen_curves=max_gen_curves
+    )
+    gen_suffix = (
+        f" (top {len(gens)} of {len(all_gens)})"
+        if len(gens) < len(all_gens)
+        else ""
+    )
     multi = _multi_id_generator_buses(gens)
 
     def gen_lbl(g: Any) -> str:
@@ -1267,7 +1376,7 @@ def plot_domain_comparison_suite(
 
     # 1) Bus voltage magnitudes (SP / DP / EMT stacked panels)
     overlay_by_domain(
-        "Bus voltage magnitudes",
+        f"Bus voltage magnitudes{bus_suffix}",
         "|V| (pu, L-L RMS)",
         lambda ts, d, b: bus_voltage_pu(ts, d, reader, b),
         logged_buses,
@@ -1283,7 +1392,7 @@ def plot_domain_comparison_suite(
     phasor_domains = tuple(d for d in avail_domains if d in {"SP", "DP"})
     if phasor_domains:
         overlay_by_domain(
-            "Bus voltage angles (SP / DP)",
+            f"Bus voltage angles{bus_suffix} (SP / DP)",
             "Angle (deg)",
             lambda ts, d, b: bus_voltage_angle_deg(ts, d, b),
             logged_buses,
@@ -1295,9 +1404,9 @@ def plot_domain_comparison_suite(
         )
 
     if gens:
-        # 3) Generator rotor frequencies + COI overlay
+        # 3) Generator rotor frequencies + COI overlay (COI uses all gens)
         overlay_by_domain(
-            "Generator rotor frequencies",
+            f"Generator rotor frequencies{gen_suffix}",
             "Frequency (Hz)",
             lambda ts, d, g: generator_frequency_hz(ts, reader, g),
             gens,
@@ -1308,7 +1417,9 @@ def plot_domain_comparison_suite(
             ref_line=f_nom,
             legend_title="Generator",
         )
-        _plot_coi_comparison(reader, domain_data, gens, fault_info=fault_info)
+        _plot_coi_comparison(
+            reader, domain_data, all_gens, fault_info=fault_info
+        )
 
         # 4) Relative rotor angles (SP / DP / EMT)
         if len(gens) >= 2:
