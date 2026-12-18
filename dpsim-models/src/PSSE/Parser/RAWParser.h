@@ -23,6 +23,7 @@ struct RawCase {
   std::vector<GeneratorData> generators;
   std::vector<BranchData> branches;
   std::vector<TransformerData> transformers;
+  std::vector<ThreeWindingTransformerData> threeWindingTransformers;
 };
 
 /// Parse a PSS/E RAW file (v33 field layout). Throws std::runtime_error on

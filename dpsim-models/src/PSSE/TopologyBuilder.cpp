@@ -123,7 +123,8 @@ std::shared_ptr<CPS::SystemTopology> Reader::buildPowerFlowTopology() const {
   requireFinitePositive(omega, "system angular frequency");
   requireFinitePositive(sBaseVA, "system MVA base");
 
-  std::map<int, const BusData *> busByNumber;
+  std::unordered_map<int, const BusData *> busByNumber;
+  busByNumber.reserve(mBuses.size());
   for (const auto &bus : mBuses) {
     if (!busByNumber.emplace(bus.number, &bus).second)
       throw std::runtime_error("PSSE topology builder: duplicate bus number " +
@@ -156,77 +157,150 @@ std::shared_ptr<CPS::SystemTopology> Reader::buildPowerFlowTopology() const {
     return *it->second;
   };
 
-  // Reject duplicate source identities before creating DPSim objects. The
-  // source key includes the equipment category because a generator and a load
-  // may legitimately share the same bus and textual ID.
-  const auto requireUniqueIdentity = [](const auto &records, const auto &key,
-                                        const char *kind) {
-    using Key = decltype(key(records.front()));
-    std::set<Key> seen;
-    for (const auto &record : records) {
-      const Key identity = key(record);
-      if (!seen.insert(identity).second)
+  // Reject duplicate source identities before creating DPSim objects using
+  // O(1) hash lookups so 70k+ bus grids build in linear time.
+  const auto hashCombine = [](std::size_t seed, std::size_t h) noexcept {
+    return seed ^ (h + 0x9e3779b97f4a7c15ULL + (seed << 6) + (seed >> 2));
+  };
+  struct PairKeyHash {
+    std::size_t operator()(const std::pair<int, std::string> &k) const noexcept {
+      return std::hash<std::string>{}(k.second) * 1000003u ^
+             std::hash<int>{}(k.first);
+    }
+  };
+  struct BranchKeyHash {
+    std::size_t
+    operator()(const std::tuple<int, int, std::string> &k) const noexcept {
+      std::size_t h = std::hash<int>{}(std::get<0>(k));
+      h ^= std::hash<int>{}(std::get<1>(k)) + 0x9e3779b97f4a7c15ULL +
+           (h << 6) + (h >> 2);
+      h ^= std::hash<std::string>{}(std::get<2>(k)) + 0x9e3779b97f4a7c15ULL +
+           (h << 6) + (h >> 2);
+      return h;
+    }
+  };
+  struct ThreeWindingKeyHash {
+    std::size_t
+    operator()(const std::tuple<int, int, int, std::string> &k) const noexcept {
+      std::size_t h = std::hash<int>{}(std::get<0>(k));
+      h ^= std::hash<int>{}(std::get<1>(k)) + 0x9e3779b97f4a7c15ULL +
+           (h << 6) + (h >> 2);
+      h ^= std::hash<int>{}(std::get<2>(k)) + 0x9e3779b97f4a7c15ULL +
+           (h << 6) + (h >> 2);
+      h ^= std::hash<std::string>{}(std::get<3>(k)) + 0x9e3779b97f4a7c15ULL +
+           (h << 6) + (h >> 2);
+      return h;
+    }
+  };
+  (void)hashCombine;
+  const auto requireUniquePair = [](const auto &records, const auto &key,
+                                    const char *kind) {
+    std::unordered_set<std::pair<int, std::string>, PairKeyHash> seen;
+    seen.reserve(records.size());
+    for (const auto &record : records)
+      if (!seen.insert(key(record)).second)
         throw std::runtime_error(
             std::string("PSSE topology builder: duplicate ") + kind +
             " source identity");
-    }
   };
-  requireUniqueIdentity(
+  const auto requireUniqueBranch = [](const auto &records, const auto &key,
+                                      const char *kind) {
+    std::unordered_set<std::tuple<int, int, std::string>, BranchKeyHash> seen;
+    seen.reserve(records.size());
+    for (const auto &record : records)
+      if (!seen.insert(key(record)).second)
+        throw std::runtime_error(
+            std::string("PSSE topology builder: duplicate ") + kind +
+            " source identity");
+  };
+  requireUniquePair(
       mGenerators,
       [](const GeneratorData &x) {
         return std::make_pair(x.bus, Reader::normalizeId(x.id));
       },
       "generator");
-  requireUniqueIdentity(
+  requireUniquePair(
       mLoads,
       [](const LoadData &x) {
         return std::make_pair(x.bus, Reader::normalizeId(x.id));
       },
       "load");
-  requireUniqueIdentity(
+  requireUniquePair(
       mFixedShunts,
       [](const FixedShuntData &x) {
         return std::make_pair(x.bus, Reader::normalizeId(x.id));
       },
       "fixed-shunt");
-  requireUniqueIdentity(
+  requireUniqueBranch(
       mBranches,
       [](const BranchData &x) {
         return std::make_tuple(x.fromBus, x.toBus, Reader::normalizeId(x.id));
       },
       "branch");
-  requireUniqueIdentity(
+  requireUniqueBranch(
       mTransformers,
       [](const TransformerData &x) {
         return std::make_tuple(x.fromBus, x.toBus, Reader::normalizeId(x.id));
       },
       "transformer");
+  {
+    std::unordered_set<std::tuple<int, int, int, std::string>,
+                       ThreeWindingKeyHash>
+        seen3w;
+    seen3w.reserve(mThreeWindingTransformers.size());
+    for (const auto &x : mThreeWindingTransformers)
+      if (!seen3w
+               .insert(std::make_tuple(x.fromBus, x.toBus, x.thirdBus,
+                                       Reader::normalizeId(x.id)))
+               .second)
+        throw std::runtime_error("PSSE topology builder: duplicate "
+                                 "three-winding transformer source identity");
+  }
 
-  // Determine which non-isolated buses actually belong to the network. All
-  // equipment records are traversed independently below; these sets are only
-  // used to allocate nodes, never as component registries.
-  std::set<int> usedBuses;
+  if (!mThreeWindingTransformers.empty() &&
+      mThreeWindingTransformerPolicy == ThreeWindingTransformerPolicy::Reject) {
+    const auto &t3 = mThreeWindingTransformers.front();
+    throw std::runtime_error(
+        "PSSE topology builder: three-winding transformer " +
+        std::to_string(t3.fromBus) + "-" + std::to_string(t3.toBus) + "-" +
+        std::to_string(t3.thirdBus) + "/" + t3.id +
+        " is rejected by ThreeWindingTransformerPolicy::Reject");
+  }
+
+  // Determine which non-isolated buses actually belong to the network and
+  // build an undirected adjacency graph to validate electrical islands.
+  std::unordered_set<int> usedBusSet;
+  usedBusSet.reserve(mBuses.size());
+  std::unordered_map<int, std::vector<int>> adjacency;
+  adjacency.reserve(mBuses.size());
+  const auto linkBuses = [&](int a, int b) {
+    if (a != b) {
+      adjacency[a].push_back(b);
+      adjacency[b].push_back(a);
+    }
+  };
   for (const auto &g : mGenerators)
     if (g.status == 1) {
       requireBus(g.bus, "generator");
-      usedBuses.insert(g.bus);
+      usedBusSet.insert(g.bus);
     }
   for (const auto &l : mLoads)
     if (l.status == 1) {
       requireBus(l.bus, "load");
-      usedBuses.insert(l.bus);
+      usedBusSet.insert(l.bus);
     }
   for (const auto &sh : mFixedShunts)
     if (sh.status == 1) {
       requireBus(sh.bus, "fixed shunt");
-      usedBuses.insert(sh.bus);
+      usedBusSet.insert(sh.bus);
     }
   for (const auto &br : mBranches)
     if (br.status == 1) {
       requireBus(br.fromBus, "branch");
       requireBus(br.toBus, "branch");
-      usedBuses.insert(br.fromBus);
-      usedBuses.insert(br.toBus);
+      usedBusSet.insert(br.fromBus);
+      usedBusSet.insert(br.toBus);
+      linkBuses(br.fromBus, br.toBus);
     }
   for (const auto &tr : mTransformers)
     if (tr.status == 1) {
@@ -236,26 +310,81 @@ std::shared_ptr<CPS::SystemTopology> Reader::buildPowerFlowTopology() const {
         throw std::runtime_error(
             "PSSE topology builder: three-winding transformer " + tr.id +
             " is not supported");
-      usedBuses.insert(tr.fromBus);
-      usedBuses.insert(tr.toBus);
+      usedBusSet.insert(tr.fromBus);
+      usedBusSet.insert(tr.toBus);
+      linkBuses(tr.fromBus, tr.toBus);
     }
+  for (const auto &t3 : mThreeWindingTransformers) {
+    if (t3.status == 0)
+      continue;
+    std::vector<int> activeEnds;
+    if (t3.status != 4) {
+      requireBus(t3.fromBus, "three-winding transformer winding 1");
+      usedBusSet.insert(t3.fromBus);
+      activeEnds.push_back(t3.fromBus);
+    }
+    if (t3.status != 2) {
+      requireBus(t3.toBus, "three-winding transformer winding 2");
+      usedBusSet.insert(t3.toBus);
+      activeEnds.push_back(t3.toBus);
+    }
+    if (t3.status != 3) {
+      requireBus(t3.thirdBus, "three-winding transformer winding 3");
+      usedBusSet.insert(t3.thirdBus);
+      activeEnds.push_back(t3.thirdBus);
+    }
+    for (std::size_t i = 1; i < activeEnds.size(); ++i)
+      linkBuses(activeEnds[0], activeEnds[i]);
+  }
 
-  // PSS/E bus type 3 defines the single power-flow reference. The reference
-  // may be represented by an online generator, or by a NetworkInjection
-  // selected explicitly by the study (or a bus-level fallback if no source
-  // remains after explicit Ignore selections).
+  std::vector<int> usedBuses(usedBusSet.begin(), usedBusSet.end());
+  std::sort(usedBuses.begin(), usedBuses.end());
+
+  // Validate electrical islands: each connected component must have exactly
+  // one type-3 slack bus. For single-island grids this enforces the exact
+  // same rule as before; for multi-island 70k-bus grids it allows 1 slack
+  // per independent synchronous island.
   std::vector<int> slackBuses;
-  for (int busNo : usedBuses)
-    if (busByNumber.at(busNo)->type == 3)
-      slackBuses.push_back(busNo);
-  if (slackBuses.size() != 1)
-    throw std::runtime_error(
-        "PSSE topology builder: expected exactly one active "
-        "type-3 slack bus among connected buses; found " +
-        std::to_string(slackBuses.size()));
+  {
+    std::unordered_set<int> visited;
+    visited.reserve(usedBuses.size());
+    std::vector<int> queue;
+    for (int startBus : usedBuses) {
+      if (!visited.insert(startBus).second)
+        continue;
+      queue.clear();
+      queue.push_back(startBus);
+      std::size_t head = 0;
+      std::vector<int> islandSlacks;
+      while (head < queue.size()) {
+        const int u = queue[head++];
+        if (busByNumber.at(u)->type == 3)
+          islandSlacks.push_back(u);
+        const auto adjIt = adjacency.find(u);
+        if (adjIt == adjacency.end())
+          continue;
+        for (int v : adjIt->second)
+          if (visited.insert(v).second)
+            queue.push_back(v);
+      }
+      if (islandSlacks.size() != 1)
+        throw std::runtime_error(
+            "PSSE topology builder: expected exactly one active type-3 slack "
+            "bus in electrical island containing bus " +
+            std::to_string(startBus) + "; found " +
+            std::to_string(islandSlacks.size()));
+      slackBuses.push_back(islandSlacks.front());
+    }
+  }
 
   auto topology = std::make_shared<CPS::SystemTopology>(mFrequencyHz);
-  std::map<int, Node::Ptr> nodes;
+  topology->mNodes.reserve(usedBuses.size() + mThreeWindingTransformers.size());
+  topology->mComponents.reserve(mGenerators.size() + mLoads.size() +
+                                mFixedShunts.size() + mBranches.size() +
+                                mTransformers.size() +
+                                3 * mThreeWindingTransformers.size() + 16);
+  std::unordered_map<int, Node::Ptr> nodes;
+  nodes.reserve(usedBuses.size());
   UInt nodeIndex = 0;
   for (int busNo : usedBuses) {
     const auto &bus = *busByNumber.at(busNo);
@@ -269,7 +398,8 @@ std::shared_ptr<CPS::SystemTopology> Reader::buildPowerFlowTopology() const {
     topology->addNode(node);
   }
 
-  std::map<int, std::vector<const GeneratorData *>> generatorsByBus;
+  std::unordered_map<int, std::vector<const GeneratorData *>> generatorsByBus;
+  generatorsByBus.reserve(mGenerators.size());
   for (const auto &g : mGenerators)
     if (g.status == 1)
       generatorsByBus[g.bus].push_back(&g);
@@ -297,14 +427,18 @@ std::shared_ptr<CPS::SystemTopology> Reader::buildPowerFlowTopology() const {
           " were explicitly ignored; no PV voltage source remains");
   }
 
-  std::set<int> slackVoltageSourceBuses;
+  std::unordered_set<int> slackVoltageSourceBuses;
+  std::vector<int> genBusOrder;
+  genBusOrder.reserve(generatorsByBus.size());
   for (auto &entry : generatorsByBus) {
+    genBusOrder.push_back(entry.first);
     auto &list = entry.second;
     std::sort(list.begin(), list.end(),
               [](const GeneratorData *a, const GeneratorData *b) {
                 return Reader::normalizeId(a->id) < Reader::normalizeId(b->id);
               });
   }
+  std::sort(genBusOrder.begin(), genBusOrder.end());
 
   // A single PV/VD controller is used per bus, with additional independently
   // identified machines retained as PQ injections at their RAW P/Q operating
@@ -315,11 +449,10 @@ std::shared_ptr<CPS::SystemTopology> Reader::buildPowerFlowTopology() const {
     topology->addComponent(component);
   };
 
-  for (auto &entry : generatorsByBus) {
-    const int busNo = entry.first;
+  for (int busNo : genBusOrder) {
     const auto &bus = *busByNumber.at(busNo);
     const double baseV = effectiveBaseKV(busNo) * 1e3;
-    const auto &list = entry.second;
+    const auto &list = generatorsByBus.at(busNo);
     std::size_t explicitNetworkInjections = 0;
     for (const auto *g : list)
       if (hasGeneratorRepresentation(busNo, g->id) &&
@@ -355,14 +488,16 @@ std::shared_ptr<CPS::SystemTopology> Reader::buildPowerFlowTopology() const {
             "impedance. Model this impedance as an explicit RAW transformer "
             "and set generator RT/XT to zero; otherwise the network would be "
             "incomplete or double-counted.");
-      if (std::abs(g.reactiveParticipationPercent - 100.0) > 1e-9)
+      if (mGeneratorVoltageControlPolicy ==
+              GeneratorVoltageControlPolicy::Strict &&
+          std::abs(g.reactiveParticipationPercent - 100.0) > 1e-9)
         throw std::runtime_error(
             "PSSE topology builder: generator " + std::to_string(g.bus) + "/" +
             g.id + " uses non-default RMPCT=" +
             std::to_string(g.reactiveParticipationPercent) +
             ". Coordinated reactive participation is not implemented; set a "
-            "supported local-voltage-control case or provide a separately "
-            "validated study representation.");
+            "supported local-voltage-control case or opt into "
+            "setGeneratorVoltageControlPolicy(LocalBusWithWarning, reason).");
       if (g.qmaxMvar < g.qminMvar)
         throw std::runtime_error("PSSE topology builder: " + generatorLabel +
                                  " has QT < QB");
@@ -373,11 +508,15 @@ std::shared_ptr<CPS::SystemTopology> Reader::buildPowerFlowTopology() const {
       if (g.pmaxMW && g.pminMW && *g.pmaxMW < *g.pminMW)
         throw std::runtime_error("PSSE topology builder: " + generatorLabel +
                                  " has PT < PB");
-      if (g.regulatedBus != 0 && g.regulatedBus != g.bus)
+      if (mGeneratorVoltageControlPolicy ==
+              GeneratorVoltageControlPolicy::Strict &&
+          g.regulatedBus != 0 && g.regulatedBus != g.bus)
         throw std::runtime_error(
             std::string("PSSE topology builder: remote voltage regulation ") +
             "is not supported for generator " + std::to_string(g.bus) + "/" +
-            g.id + " (IREG=" + std::to_string(g.regulatedBus) + ")");
+            g.id + " (IREG=" + std::to_string(g.regulatedBus) +
+            "; call setGeneratorVoltageControlPolicy(LocalBusWithWarning, "
+            "reason) to regulate the local bus)");
 
       const bool hasRepresentation = hasGeneratorRepresentation(busNo, g.id);
       const auto representation = hasRepresentation
@@ -434,10 +573,11 @@ std::shared_ptr<CPS::SystemTopology> Reader::buildPowerFlowTopology() const {
     }
   }
 
-  // If the type-3 bus has no online generator, create the slack source because
+  // If a type-3 bus has no online generator, create the slack source because
   // the bus type itself, not a GENCLS or H=0 heuristic, explicitly defines it.
-  const int slackBus = slackBuses.front();
-  if (slackVoltageSourceBuses.find(slackBus) == slackVoltageSourceBuses.end()) {
+  for (int slackBus : slackBuses) {
+    if (slackVoltageSourceBuses.find(slackBus) != slackVoltageSourceBuses.end())
+      continue;
     const auto &bus = *busByNumber.at(slackBus);
     const double baseV = effectiveBaseKV(slackBus) * 1e3;
     auto slack = std::make_shared<SP::Ph1::NetworkInjection>(
@@ -462,21 +602,13 @@ std::shared_ptr<CPS::SystemTopology> Reader::buildPowerFlowTopology() const {
     requireFinite(load.iqMvar, loadLabel + " IQ");
     requireFinite(load.ypMW, loadLabel + " YP");
     requireFinite(load.yqMvar, loadLabel + " YQ");
-    // SP::Load is constant-PQ. Do not silently drop ZIP current/admittance
-    // terms; those require a separate native load composition.
-    if (std::abs(load.ipMW) > 0.0 || std::abs(load.iqMvar) > 0.0 ||
-        std::abs(load.ypMW) > 0.0 || std::abs(load.yqMvar) > 0.0) {
-      throw std::runtime_error(
-          "PSSE topology builder: ZIP load " + std::to_string(load.bus) + "/" +
-          load.id +
-          " contains IP/IQ/YP/YQ terms; native SP ZIP mapping "
-          "is not implemented, so the load was not approximated");
-    }
+    const auto [pMW, qMvar] =
+        resolveLoadPowerMWMvar(load, busByNumber.at(load.bus)->vmPu);
     const double baseV = effectiveBaseKV(load.bus) * 1e3;
     const std::string name = Reader::loadName(load.bus, load.id);
     auto component =
         std::make_shared<SP::Ph1::Load>(name, name, Logger::Level::off);
-    component->setParameters(load.pMW * 1e6, load.qMvar * 1e6, baseV);
+    component->setParameters(pMW * 1e6, qMvar * 1e6, baseV);
     component->modifyPowerFlowBusType(PowerflowBusType::PQ);
     connectOne(component, nodes.at(load.bus), name + "_T0");
     addComponent(component);
@@ -541,14 +673,9 @@ std::shared_ptr<CPS::SystemTopology> Reader::buildPowerFlowTopology() const {
           "PSSE topology builder: negative branch resistance at " +
           std::to_string(branch.fromBus) + "-" + std::to_string(branch.toBus) +
           "/" + branch.id);
-    if (branch.xPu <= 0.0)
-      throw std::runtime_error(
-          "PSSE topology builder: non-positive branch X at " +
-          std::to_string(branch.fromBus) + "-" + std::to_string(branch.toBus) +
-          "/" + branch.id +
-          "; series capacitive/zero-X branches need an explicit model");
+    const double xPu = resolveBranchReactancePu(branch);
     const double rOhm = rPu * zBase;
-    const double lH = branch.xPu * zBase / omega;
+    const double lH = xPu * zBase / omega;
     const double cF = resolveLineCapacitanceF(branch, branch.fromBus);
     if (!std::isfinite(cF))
       throw std::runtime_error(
@@ -602,12 +729,9 @@ std::shared_ptr<CPS::SystemTopology> Reader::buildPowerFlowTopology() const {
       throw std::runtime_error(
           "PSSE topology builder: three-winding transformer " + transformer.id +
           " is not supported");
-        const bool supportedTapSnapshot =
-        (transformer.winding1ControlCode == 0 ||
-         transformer.winding1ControlCode == 1) &&
-        transformer.winding1TapCorrectionTable == 0 &&
-        std::abs(transformer.winding1LoadDropR) <= 1e-12 &&
-        std::abs(transformer.winding1LoadDropX) <= 1e-12;
+    const bool supportedTapSnapshot = isTransformerControlSupported(
+        transformer.winding1ControlCode, transformer.winding1TapCorrectionTable,
+        transformer.winding1LoadDropR, transformer.winding1LoadDropX);
 
     if (!supportedTapSnapshot)
       throw std::runtime_error(
@@ -615,8 +739,9 @@ std::shared_ptr<CPS::SystemTopology> Reader::buildPowerFlowTopology() const {
           std::to_string(transformer.fromBus) + "-" +
           std::to_string(transformer.toBus) + "/" + transformer.id +
           " has unsupported tap control data. COD=1 is accepted only as a "
-          "frozen WINDV1 snapshot with TAB=0 and CR=CX=0; automatic tap "
-          "regulation is not simulated.");
+          "frozen WINDV1 snapshot with TAB=0 and CR=CX=0 under Strict policy "
+          "(call setTransformerControlPolicy(FrozenTapSnapshotWithWarning, "
+          "reason) to freeze other tap-control modes at their RAW snapshot).");
     const std::string transformerLabel =
         "transformer " + std::to_string(transformer.fromBus) + "-" +
         std::to_string(transformer.toBus) + "/" + transformer.id;
@@ -683,6 +808,69 @@ std::shared_ptr<CPS::SystemTopology> Reader::buildPowerFlowTopology() const {
     }
   }
 
+  // Three-winding transformers: exact PSS/E star (T/Y) equivalent consisting
+  // of one internal star node + up to three 2-winding transformers whose
+  // leakage impedance sits on the secondary (star) side.
+  std::size_t starNodeCount = 0;
+  for (const auto &t3 : mThreeWindingTransformers) {
+    if (t3.status == 0)
+      continue;
+    const auto star = buildThreeWindingStarModel(t3);
+    const std::string starUid =
+        Reader::threeWindingStarNodeName(t3.fromBus, t3.toBus, t3.thirdBus, t3.id);
+    const double vStarBase = star.starBaseKV * 1e3;
+    const Complex vStarInit =
+        std::polar(star.vmStarPu * vStarBase, Math::degToRad(star.anStarDeg));
+    auto starNode = std::make_shared<Node>(starUid, starUid, nodeIndex++,
+                                           PhaseType::Single,
+                                           std::vector<Complex>{vStarInit});
+    topology->addNode(starNode);
+    ++starNodeCount;
+
+    const double zBaseStar = vStarBase * vStarBase / sBaseVA;
+    for (int i = 0; i < 3; ++i) {
+      const auto &leg = star.legs[i];
+      if (!leg.active)
+        continue;
+      if (!isTransformerControlSupported(leg.controlCode, leg.tapTable,
+                                         leg.loadDropR, leg.loadDropX))
+        throw std::runtime_error(
+            "PSSE topology builder: three-winding transformer " +
+            std::to_string(t3.fromBus) + "-" + std::to_string(t3.toBus) + "-" +
+            std::to_string(t3.thirdBus) + "/" + t3.id + " winding " +
+            std::to_string(leg.windingNumber) +
+            " has unsupported tap control data under Strict policy.");
+      const double v1Base = leg.extBusBaseKV * 1e3;
+      const double v1Eff = leg.windingExtKV * 1e3;
+      const double ratio = v1Eff / vStarBase;
+      const double rOhm = leg.rStarPu * zBaseStar;
+      const double xOhm = leg.xStarPu * zBaseStar;
+      requireFinitePositive(ratio, "3W transformer turns ratio");
+      const std::string legName = Reader::threeWindingLegName(
+          t3.fromBus, t3.toBus, t3.thirdBus, t3.id, leg.windingNumber);
+      auto comp = std::make_shared<SP::Ph1::Transformer>(legName, legName,
+                                                         Logger::Level::off);
+      comp->setParameters(v1Base, vStarBase, ratio, leg.angleRad, rOhm,
+                          xOhm / omega);
+      comp->setReferenceWinding(WindingReference::Secondary);
+      comp->setBaseVoltage(vStarBase);
+      connectTwo(comp, nodes.at(leg.externalBus), starNode, legName);
+      addComponent(comp);
+    }
+    if (star.legs[0].active && (star.mag1S != 0.0 || star.mag2S != 0.0)) {
+      const std::string shuntName =
+          Reader::threeWindingLegName(t3.fromBus, t3.toBus, t3.thirdBus, t3.id,
+                                      1) +
+          "_MAG";
+      auto shunt = std::make_shared<SP::Ph1::Shunt>(shuntName, shuntName,
+                                                    Logger::Level::off);
+      shunt->setParameters(star.mag1S, star.mag2S);
+      shunt->setBaseVoltage(star.legs[0].extBusBaseKV * 1e3);
+      connectOne(shunt, nodes.at(t3.fromBus), shuntName + "_T0");
+      addComponent(shunt);
+    }
+  }
+
   // Ensure the component-to-node index is complete and every terminal is
   // connected before exposing the topology to the power-flow solver.
   topology->componentsAtNodeList();
@@ -692,7 +880,7 @@ std::shared_ptr<CPS::SystemTopology> Reader::buildPowerFlowTopology() const {
       checkConnected(powerComp);
   }
 
-  if (topology->mNodes.size() != nodes.size())
+  if (topology->mNodes.size() != nodes.size() + starNodeCount)
     throw std::logic_error(
         "PSSE topology builder: internal node count mismatch");
 
@@ -754,7 +942,24 @@ void Reader::validatePowerFlowTopology(
     }
 
   std::unordered_set<std::string> expectedNodeNames;
-  expectedNodeNames.reserve(expectedBusSet.size());
+  expectedNodeNames.reserve(expectedBusSet.size() +
+                            mThreeWindingTransformers.size());
+  for (const auto &t3 : mThreeWindingTransformers) {
+    if (t3.status == 0)
+      continue;
+    if (mThreeWindingTransformerPolicy == ThreeWindingTransformerPolicy::Reject)
+      throw std::runtime_error(
+          "PSSE topology builder: three-winding transformer is rejected by "
+          "policy");
+    if (t3.status != 4)
+      addBus(t3.fromBus, "three-winding transformer winding 1");
+    if (t3.status != 2)
+      addBus(t3.toBus, "three-winding transformer winding 2");
+    if (t3.status != 3)
+      addBus(t3.thirdBus, "three-winding transformer winding 3");
+    expectedNodeNames.insert(
+        threeWindingStarNodeName(t3.fromBus, t3.toBus, t3.thirdBus, t3.id));
+  }
   for (int busNo : expectedBusSet)
     expectedNodeNames.insert(nodeName(busNo));
   if (systemPF.mNodes.size() != expectedNodeNames.size())
@@ -860,22 +1065,40 @@ void Reader::validatePowerFlowTopology(
     if (sh.status == 1)
       requireComponent(shuntName(sh.bus, sh.id), "SP::Ph1::Shunt",
                        static_cast<SP::Ph1::Shunt *>(nullptr));
+  for (const auto &t3 : mThreeWindingTransformers) {
+    if (t3.status == 0)
+      continue;
+    const auto star = buildThreeWindingStarModel(t3);
+    for (int i = 0; i < 3; ++i)
+      if (star.legs[i].active)
+        requireComponent(threeWindingLegName(t3.fromBus, t3.toBus, t3.thirdBus,
+                                             t3.id, star.legs[i].windingNumber),
+                         "SP::Ph1::Transformer",
+                         static_cast<SP::Ph1::Transformer *>(nullptr));
+    if (star.legs[0].active && (star.mag1S != 0.0 || star.mag2S != 0.0))
+      requireComponent(threeWindingLegName(t3.fromBus, t3.toBus, t3.thirdBus,
+                                           t3.id, 1) +
+                           "_MAG",
+                       "SP::Ph1::Shunt",
+                       static_cast<SP::Ph1::Shunt *>(nullptr));
+  }
 
   // A type-3 bus without any in-service, non-ignored generator gets the
-  // explicit synthetic slack source in the PF builder. Verify its identity so
-  // that the dynamic builder can reproduce it without guessing.
+  // explicit synthetic slack source in the PF builder. O(1) per slack bus.
+  std::unordered_set<int> busesWithActiveGen;
+  busesWithActiveGen.reserve(mGenerators.size());
+  for (const auto &g : mGenerators) {
+    if (g.status != 1)
+      continue;
+    if (!hasGeneratorRepresentation(g.bus, g.id) ||
+        generatorRepresentation(g.bus, g.id) != GeneratorRepresentation::Ignore)
+      busesWithActiveGen.insert(g.bus);
+  }
   for (int busNo : expectedBusSet) {
     const auto bus = busByNumber.at(busNo);
     if (bus->type != 3)
       continue;
-    const bool hasSource = std::any_of(
-        mGenerators.begin(), mGenerators.end(), [&](const GeneratorData &g) {
-          return g.bus == busNo && g.status == 1 &&
-                 (!hasGeneratorRepresentation(g.bus, g.id) ||
-                  generatorRepresentation(g.bus, g.id) !=
-                      GeneratorRepresentation::Ignore);
-        });
-    if (!hasSource)
+    if (!busesWithActiveGen.count(busNo))
       requireComponent("PSSE_SLACK_" + std::to_string(busNo),
                        "SP::Ph1::NetworkInjection",
                        static_cast<SP::Ph1::NetworkInjection *>(nullptr));
@@ -904,6 +1127,19 @@ std::string Reader::transformerName(int fromBus, int toBus,
                                     const std::string &id) {
   return "PSSE_TRANSFORMER_" + std::to_string(fromBus) + "_" +
          std::to_string(toBus) + "_" + safeToken(id);
+}
+std::string Reader::threeWindingStarNodeName(int fromBus, int toBus,
+                                             int thirdBus,
+                                             const std::string &id) {
+  return "PSSE_3W_STAR_" + std::to_string(fromBus) + "_" +
+         std::to_string(toBus) + "_" + std::to_string(thirdBus) + "_" +
+         safeToken(id);
+}
+std::string Reader::threeWindingLegName(int fromBus, int toBus, int thirdBus,
+                                        const std::string &id, int winding) {
+  return "PSSE_TRANSFORMER3W_" + std::to_string(fromBus) + "_" +
+         std::to_string(toBus) + "_" + std::to_string(thirdBus) + "_" +
+         safeToken(id) + "_W" + std::to_string(winding);
 }
 
 } // namespace CPS::PSSE

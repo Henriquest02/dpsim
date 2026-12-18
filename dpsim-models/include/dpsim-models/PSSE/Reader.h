@@ -114,6 +114,30 @@ struct TransformerData {
   double rateA2MVA = 0.0, rateB2MVA = 0.0, rateC2MVA = 0.0;
 };
 
+/// PSS/E three-winding transformer (5-record block). Stored in full source
+/// units; expanded into an exact PSS/E star (T/Y) equivalent of 1 internal
+/// star node + 3 two-winding transformers during topology construction.
+struct ThreeWindingTransformerData {
+  int fromBus = 0, toBus = 0, thirdBus = 0;
+  std::string id, name;
+  int cw = 1, cz = 1, cm = 1;
+  double mag1Pu = 0.0, mag2Pu = 0.0;
+  int status = 1; // 0=OOS, 1=all in, 2=W2 out, 3=W3 out, 4=W1 out
+  double r12Pu = 0.0, x12Pu = 0.0, sbase12MVA = 0.0;
+  double r23Pu = 0.0, x23Pu = 0.0, sbase23MVA = 0.0;
+  double r31Pu = 0.0, x31Pu = 0.0, sbase31MVA = 0.0;
+  double vmStarPu = 1.0, anStarDeg = 0.0;
+  double winding1Pu = 1.0, nominal1KV = 0.0, angle1Deg = 0.0;
+  double winding2Pu = 1.0, nominal2KV = 0.0, angle2Deg = 0.0;
+  double winding3Pu = 1.0, nominal3KV = 0.0, angle3Deg = 0.0;
+  int winding1ControlCode = 0, winding2ControlCode = 0, winding3ControlCode = 0;
+  int winding1TapTable = 0, winding2TapTable = 0, winding3TapTable = 0;
+  double winding1LoadDropR = 0.0, winding1LoadDropX = 0.0;
+  double winding2LoadDropR = 0.0, winding2LoadDropX = 0.0;
+  double winding3LoadDropR = 0.0, winding3LoadDropX = 0.0;
+  std::size_t sourceLine = 0;
+};
+
 /// PSS/E DYR model record. `parameters` excludes bus/model/ID.
 struct DynamicModelData {
   int bus = 0;
@@ -192,8 +216,11 @@ enum class GeneratorRepresentation { DynamicMachine, NetworkInjection, Ignore };
 /// saturation by default; ignoring it is an explicit study approximation.
 enum class MachineSaturationPolicy { RejectNonZero, IgnoreWithWarning };
 
-/// Explicit DPSim reduced-order machine selected for a source generator model.
-enum class GeneratorModelKind { VBR4, VBR5, VBR6a, VBR6b };
+/// Explicit DPSim synchronous machine model selected for a source generator.
+/// VBR3/VBR4/VBR5/VBR6a/VBR6b map to ReducedOrderSynchronGeneratorVBR across
+/// SP, DP and EMT. Classical PSS/E GENCLS records with H > 0 map directly to
+/// SynchronGeneratorTrStab across SP, DP and EMT.
+enum class GeneratorModelKind { VBR3, VBR4, VBR5, VBR6a, VBR6b };
 
 /// Dynamic load representation. Unspecified forces the study to make a choice.
 enum class DynamicLoadRepresentation {
@@ -210,6 +237,10 @@ enum class TransformerReferencePolicy { HigherVoltage, Winding1, Winding2 };
 /// the Reader never changes source data unless the user opts in.
 struct NumericalOptions {
   std::optional<double> minimumLineResistancePu;
+  /// Optional positive reactance floor [pu] applied only to zero-impedance
+  /// branches (0 <= X < floor). Negative capacitive X is modelled natively as
+  /// a series R-C branch across PF, SP, DP and EMT.
+  std::optional<double> minimumBranchReactancePu;
   std::optional<double> lineCapacitanceF;
   std::optional<double> lineShuntConductanceS;
   std::optional<double> fixedShuntConductanceS;
@@ -228,6 +259,27 @@ struct ExciterStaticOverride {
   double MaxEfd = 0.0, MinEfd = 0.0, Kbc = 0.0;
 };
 
+/// Explicit parameters for DPsim ExciterDC1 (IEEE Type DC1 / EXDC1 / ESDC1A).
+struct ExciterDC1Override {
+  double Tr = 0.0, Ta = 0.0, Tb = 0.0, Tc = 0.0;
+  double Tef = 0.0, Tf = 0.0, Ka = 0.0, Kef = 0.0, Kf = 0.0;
+  double Aef = 0.0, Bef = 0.0, MaxVa = 0.0, MinVa = 0.0;
+};
+
+/// Explicit parameters for DPsim ExciterDC1Simp (IEEE DC1 without Tb/Tc,
+/// matching PSS/E IEEET1 and EXDC1/ESDC1A with Tb=Tc=0).
+struct ExciterDC1SimpOverride {
+  double Tr = 0.0, Ta = 0.0, Tef = 0.0, Tf = 0.0;
+  double Ka = 0.0, Kef = 0.0, Kf = 0.0;
+  double Aef = 0.0, Bef = 0.0, MaxVa = 0.0, MinVa = 0.0;
+};
+
+/// Explicit parameters for DPsim ExciterST1Simp (simplified static exciter
+/// with transducer lag Tr and proportional gain Ka).
+struct ExciterST1SimpOverride {
+  double Tr = 0.0, Ka = 0.0, MaxVa = 0.0, MinVa = 0.0;
+};
+
 /// Explicit approximation of a source stabiliser by DPsim PSS1A.
 struct PSS1AOverride {
   double Kp = 0.0, Kv = 0.0, Kw = 0.0;
@@ -239,6 +291,24 @@ struct PSS1AOverride {
 struct GovernorType1Override {
   double T3 = 0.0, T4 = 0.0, T5 = 0.0, Tc = 0.0, Ts = 0.0;
   double R = 0.0, Tmin = 0.0, Tmax = 0.0, OmRef = 1.0;
+};
+
+/// Explicit parameters for DPsim HydroTurbineGovernor + HydroTurbine
+/// (exact linear match to PSS/E IEEEG2).
+struct HydroTurbineGovernorOverride {
+  double R = 0.0, T1 = 0.0, T2 = 0.0, T3 = 0.0;
+  double Pmax = 0.0, Pmin = 0.0, OmRef = 1.0;
+  double Tw = 0.0;
+};
+
+/// Explicit parameters for DPsim SteamTurbineGovernor + SteamTurbine
+/// (exact tandem-compound match to single-shaft PSS/E IEEEG1).
+struct SteamTurbineGovernorOverride {
+  double R = 0.0, T1 = 0.0, T2 = 0.0, T3 = 0.0;
+  double dPmax = 0.0, dPmin = 0.0, Pmax = 0.0, Pmin = 0.0;
+  double OmRef = 1.0, Kbc = 0.0;
+  double Fhp = 0.0, Fip = 0.0, Flp = 0.0;
+  double Tch = 0.0, Trh = 0.0, Tco = 0.0;
 };
 
 /// Provenance item for imported, overridden or derived data.
@@ -259,10 +329,36 @@ struct ReaderReportEntry {
 /// lines, FACTS, GNE devices, induction machines).
 enum class UnsupportedSectionPolicy { Error, Warn };
 
+/// Controls how much per-element provenance is stored in `report()`.
+/// `Full` (default) records every parsed element; `Compact` omits per-element
+/// `"source"` entries while keeping all warnings, overrides, regularizations,
+/// and file-level summaries (recommended for 10k-70k+ bus grids).
+enum class ReportVerbosity { Full, Compact };
+
+/// How active three-winding transformers are handled during topology building.
+/// `StarEquivalent` (default) expands each active record into its exact PSS/E
+/// star (T/Y) equivalent (1 internal star node + 3 two-winding transformers).
+/// `Reject` refuses active three-winding transformers explicitly.
+enum class ThreeWindingTransformerPolicy { StarEquivalent, Reject };
+
+/// Handling of transformer tap/phase control fields (COD, TAB, CR, CX) beyond
+/// fixed taps (`COD=0`) and basic frozen `COD=1` snapshots.
+enum class TransformerControlPolicy { Strict, FrozenTapSnapshotWithWarning };
+
+/// Handling of generator remote voltage regulation (`IREG != bus`) and
+/// coordinated reactive participation (`RMPCT != 100`).
+enum class GeneratorVoltageControlPolicy { Strict, LocalBusWithWarning };
+
+/// Handling of RAW loads with non-zero ZIP current/admittance terms (IP/IQ/YP/YQ).
+enum class ZipLoadPolicy { Reject, EquivalentConstantPQWithWarning };
+
 /// Options for Reader::mapSourceControllers().
 struct SourceControllerMapOptions {
   bool useExciter = true;
   bool usePSS = true;
+  /// Map exact native governor/turbine source records (IEEEG1 -> Steam,
+  /// IEEEG2 -> Hydro). Opt-in (false by default) to preserve existing studies.
+  bool useGovernor = false;
   /// SEXS/SCRX have no transducer time constant; this value is used for Tr.
   double simpleExciterTr = 0.0;
   /// Allow explicitly reported reductions of EXST1/ESST1A to ExciterStatic.
@@ -272,7 +368,7 @@ struct SourceControllerMapOptions {
 };
 
 struct SourceControllerMapSummary {
-  std::size_t exciters = 0, stabilizers = 0, skipped = 0;
+  std::size_t exciters = 0, stabilizers = 0, governors = 0, skipped = 0;
 };
 
 /// Hash for (bus, normalised machine ID) keys.
@@ -311,6 +407,38 @@ public:
     return mUnsupportedSectionPolicy;
   }
 
+  /// Control report memory footprint for very large grids (10k-70k+ buses).
+  /// Must be called before loadCase(); survives later loadCase() calls.
+  void setReportVerbosity(ReportVerbosity verbosity) {
+    mReportVerbosity = verbosity;
+  }
+  ReportVerbosity reportVerbosity() const noexcept { return mReportVerbosity; }
+
+  /// Explicit policies for large-grid RAW features (all default to current
+  /// strict behaviour except ThreeWindingTransformerPolicy::StarEquivalent).
+  void setThreeWindingTransformerPolicy(ThreeWindingTransformerPolicy policy,
+                                        const std::string &reason = "");
+  ThreeWindingTransformerPolicy
+  threeWindingTransformerPolicy() const noexcept {
+    return mThreeWindingTransformerPolicy;
+  }
+
+  void setTransformerControlPolicy(TransformerControlPolicy policy,
+                                   const std::string &reason);
+  TransformerControlPolicy transformerControlPolicy() const noexcept {
+    return mTransformerControlPolicy;
+  }
+
+  void setGeneratorVoltageControlPolicy(GeneratorVoltageControlPolicy policy,
+                                        const std::string &reason);
+  GeneratorVoltageControlPolicy
+  generatorVoltageControlPolicy() const noexcept {
+    return mGeneratorVoltageControlPolicy;
+  }
+
+  void setZipLoadPolicy(ZipLoadPolicy policy, const std::string &reason);
+  ZipLoadPolicy zipLoadPolicy() const noexcept { return mZipLoadPolicy; }
+
   // ---- Optional diagnostics through the DPSim logger (disabled by default) ----
   // The built-in report (report(), reportText(), warnings()) is always kept.
   // Attaching a logger additionally mirrors it to a spdlog sink: the case
@@ -346,6 +474,10 @@ public:
   const std::vector<BranchData> &branches() const noexcept { return mBranches; }
   const std::vector<TransformerData> &transformers() const noexcept {
     return mTransformers;
+  }
+  const std::vector<ThreeWindingTransformerData> &
+  threeWindingTransformers() const noexcept {
+    return mThreeWindingTransformers;
   }
   const std::vector<DynamicModelData> &dynamicModels() const noexcept {
     return mDynamicModels;
@@ -431,6 +563,12 @@ public:
   // D3: effective SI/per-unit values after explicitly requested numerical
   // options. These methods do not mutate the source records.
   double resolveBranchResistancePu(const BranchData &branch) const;
+  double resolveBranchReactancePu(const BranchData &branch) const;
+  /// Resolve load active/reactive power [MW, Mvar] under ZipLoadPolicy.
+  /// Under Reject (default), non-zero IP/IQ/YP/YQ throws. Under
+  /// EquivalentConstantPQWithWarning, evaluates P_L + I_P*V + Y_P*V^2 at RAW V.
+  std::pair<double, double> resolveLoadPowerMWMvar(const LoadData &load,
+                                                   double vmPu) const;
   double resolveLineCapacitanceF(const BranchData &branch, int baseBus) const;
   double resolveLineShuntConductanceS(const BranchData &branch, int baseBus,
                                       bool fromEnd) const;
@@ -451,6 +589,15 @@ public:
   void setExciterStatic(int bus, const std::string &machineId,
                         const ExciterStaticOverride &parameters,
                         const std::string &sourceModel);
+  void setExciterDC1(int bus, const std::string &machineId,
+                     const ExciterDC1Override &parameters,
+                     const std::string &sourceModel);
+  void setExciterDC1Simp(int bus, const std::string &machineId,
+                         const ExciterDC1SimpOverride &parameters,
+                         const std::string &sourceModel);
+  void setExciterST1Simp(int bus, const std::string &machineId,
+                         const ExciterST1SimpOverride &parameters,
+                         const std::string &sourceModel);
   void setPSS1A(int bus, const std::string &machineId,
                 const PSS1AOverride &parameters,
                 const std::string &sourceModel);
@@ -463,9 +610,29 @@ public:
       int bus, const std::string &machineId,
       const GovernorType1Override &parameters,
       const std::string &sourceModel = "manual study-level parameters");
+  void setHydroTurbineGovernor(
+      int bus, const std::string &machineId,
+      const HydroTurbineGovernorOverride &parameters,
+      const std::string &sourceModel = "manual study-level parameters");
+  void setSteamTurbineGovernor(
+      int bus, const std::string &machineId,
+      const SteamTurbineGovernorOverride &parameters,
+      const std::string &sourceModel = "manual study-level parameters");
   const std::map<std::pair<int, std::string>, ExciterStaticOverride> &
   exciterOverrides() const noexcept {
     return mExciterOverrides;
+  }
+  const std::map<std::pair<int, std::string>, ExciterDC1Override> &
+  exciterDC1Overrides() const noexcept {
+    return mExciterDC1Overrides;
+  }
+  const std::map<std::pair<int, std::string>, ExciterDC1SimpOverride> &
+  exciterDC1SimpOverrides() const noexcept {
+    return mExciterDC1SimpOverrides;
+  }
+  const std::map<std::pair<int, std::string>, ExciterST1SimpOverride> &
+  exciterST1SimpOverrides() const noexcept {
+    return mExciterST1SimpOverrides;
   }
   const std::map<std::pair<int, std::string>, PSS1AOverride> &
   pssOverrides() const noexcept {
@@ -474,6 +641,14 @@ public:
   const std::map<std::pair<int, std::string>, GovernorType1Override> &
   governorOverrides() const noexcept {
     return mGovernorOverrides;
+  }
+  const std::map<std::pair<int, std::string>, HydroTurbineGovernorOverride> &
+  hydroGovernorOverrides() const noexcept {
+    return mHydroGovernorOverrides;
+  }
+  const std::map<std::pair<int, std::string>, SteamTurbineGovernorOverride> &
+  steamGovernorOverrides() const noexcept {
+    return mSteamGovernorOverrides;
   }
 
   // D3: explicit numerical options; defaults preserve the input files.
@@ -573,6 +748,11 @@ public:
   static std::string branchName(int fromBus, int toBus, const std::string &id);
   static std::string transformerName(int fromBus, int toBus,
                                      const std::string &id);
+  static std::string threeWindingStarNodeName(int fromBus, int toBus,
+                                              int thirdBus,
+                                              const std::string &id);
+  static std::string threeWindingLegName(int fromBus, int toBus, int thirdBus,
+                                         const std::string &id, int winding);
 
 private:
   bool mLoaded = false;
@@ -587,6 +767,7 @@ private:
   std::vector<GeneratorData> mGenerators;
   std::vector<BranchData> mBranches;
   std::vector<TransformerData> mTransformers;
+  std::vector<ThreeWindingTransformerData> mThreeWindingTransformers;
   std::vector<DynamicModelData> mDynamicModels;
   std::vector<DydModelData> mDydModels;
   std::vector<DyrLoadModelData> mDyrLoadModels;
@@ -605,8 +786,13 @@ private:
   ControllerNumericalOptions mControllerNumericalOptions;
   using MachineKey = std::pair<int, std::string>;
   std::map<MachineKey, ExciterStaticOverride> mExciterOverrides;
+  std::map<MachineKey, ExciterDC1Override> mExciterDC1Overrides;
+  std::map<MachineKey, ExciterDC1SimpOverride> mExciterDC1SimpOverrides;
+  std::map<MachineKey, ExciterST1SimpOverride> mExciterST1SimpOverrides;
   std::map<MachineKey, PSS1AOverride> mPSSOverrides;
   std::map<MachineKey, GovernorType1Override> mGovernorOverrides;
+  std::map<MachineKey, HydroTurbineGovernorOverride> mHydroGovernorOverrides;
+  std::map<MachineKey, SteamTurbineGovernorOverride> mSteamGovernorOverrides;
   std::map<std::tuple<int, std::string, std::string>, L0Policy> mL0Policies;
   std::map<MachineKey, GeneratorRepresentation> mGeneratorRepresentations;
   std::map<MachineKey, GeneratorModelKind> mGeneratorModelOverrides;
@@ -622,6 +808,17 @@ private:
 
   UnsupportedSectionPolicy mUnsupportedSectionPolicy =
       UnsupportedSectionPolicy::Error;
+  ReportVerbosity mReportVerbosity = ReportVerbosity::Full;
+  ThreeWindingTransformerPolicy mThreeWindingTransformerPolicy =
+      ThreeWindingTransformerPolicy::StarEquivalent;
+  TransformerControlPolicy mTransformerControlPolicy =
+      TransformerControlPolicy::Strict;
+  std::string mTransformerControlPolicyReason;
+  GeneratorVoltageControlPolicy mGeneratorVoltageControlPolicy =
+      GeneratorVoltageControlPolicy::Strict;
+  std::string mGeneratorVoltageControlPolicyReason;
+  ZipLoadPolicy mZipLoadPolicy = ZipLoadPolicy::Reject;
+  std::string mZipLoadPolicyReason;
   std::map<std::string, L0Policy> mDefaultL0Policies;
 
   // Lookup indices built once per loaded case (loadCase), so that every
@@ -645,6 +842,33 @@ private:
                                   const std::vector<std::string> &sourceModels,
                                   const std::string &replacement,
                                   const std::string &replacementBasis);
+  struct ThreeWindingStarLeg {
+    int externalBus = 0;
+    int windingNumber = 1; // 1, 2, or 3
+    bool active = true;
+    double rStarPu = 0.0; // pu on system Sbase, star side
+    double xStarPu = 0.0; // pu on system Sbase, star side
+    double windingExtKV = 0.0;
+    double extBusBaseKV = 0.0;
+    double angleRad = 0.0;
+    int controlCode = 0;
+    int tapTable = 0;
+    double loadDropR = 0.0;
+    double loadDropX = 0.0;
+  };
+  struct ThreeWindingStarModel {
+    double starBaseKV = 0.0;
+    double vmStarPu = 1.0;
+    double anStarDeg = 0.0;
+    double mag1S = 0.0;
+    double mag2S = 0.0;
+    ThreeWindingStarLeg legs[3];
+  };
+  ThreeWindingStarModel
+  buildThreeWindingStarModel(const ThreeWindingTransformerData &t) const;
+  bool isTransformerControlSupported(int controlCode, int tapTable,
+                                     double loadDropR, double loadDropX) const;
+
   void validatePowerFlowTopology(const CPS::SystemTopology &systemPF) const;
   template <typename D>
   std::shared_ptr<CPS::SystemTopology>

@@ -28,6 +28,7 @@ void Reader::validate() {
   if (mBuses.empty())
     throw std::runtime_error("PSSE Reader: RAW contains no BUS records");
   std::unordered_set<int> buses;
+  buses.reserve(mBuses.size());
   for (const auto &b : mBuses) {
     if (b.number <= 0 || b.baseKV <= 0.0)
       throw std::runtime_error("Invalid bus number/base kV in RAW");
@@ -54,7 +55,14 @@ void Reader::validate() {
     checkBus(x.fromBus, "TRANSFORMER from");
     checkBus(x.toBus, "TRANSFORMER to");
   }
-    // COD=1 is accepted as a frozen operating-point tap snapshot only
+  for (const auto &x : mThreeWindingTransformers) {
+    checkBus(x.fromBus, "TRANSFORMER_3W winding 1");
+    checkBus(x.toBus, "TRANSFORMER_3W winding 2");
+    checkBus(x.thirdBus, "TRANSFORMER_3W winding 3");
+  }
+  constexpr std::size_t kMaxPerElementWarnings = 50;
+  std::size_t cod1WarnCount = 0;
+  // COD=1 is accepted as a frozen operating-point tap snapshot only
   // when no tap-correction table or load-drop compensation is configured.
   for (const auto &t : mTransformers) {
     if (t.status != 1 || t.winding1ControlCode != 1 ||
@@ -62,21 +70,27 @@ void Reader::validate() {
         std::abs(t.winding1LoadDropR) > 1e-12 ||
         std::abs(t.winding1LoadDropX) > 1e-12)
       continue;
-
-    const std::string transformerId =
-        std::to_string(t.fromBus) + "-" +
-        std::to_string(t.toBus) + "/" + t.id;
-
-    const std::string note =
-        "COD=1 voltage regulation is represented using the current "
-        "RAW WINDV1/ANG1 snapshot as a fixed tap. Automatic tap "
-        "regulation is not simulated.";
-
-    mWarnings.push_back(
-        "Transformer " + transformerId + ": " + note);
-
-    addReport({"warning", t.fromBus, t.id, "COD", "1",
-               "RAW", mRawFile, 0, note});
+    ++cod1WarnCount;
+    if (cod1WarnCount <= kMaxPerElementWarnings) {
+      const std::string transformerId =
+          std::to_string(t.fromBus) + "-" +
+          std::to_string(t.toBus) + "/" + t.id;
+      const std::string note =
+          "COD=1 voltage regulation is represented using the current "
+          "RAW WINDV1/ANG1 snapshot as a fixed tap. Automatic tap "
+          "regulation is not simulated.";
+      mWarnings.push_back("Transformer " + transformerId + ": " + note);
+      addReport({"warning", t.fromBus, t.id, "COD", "1", "RAW", mRawFile, 0,
+                 note});
+    }
+  }
+  if (cod1WarnCount > kMaxPerElementWarnings) {
+    const std::string msg =
+        std::to_string(cod1WarnCount - kMaxPerElementWarnings) +
+        " additional COD=1 transformers represented as fixed WINDV1 snapshots.";
+    mWarnings.push_back(msg);
+    addReport({"warning", 0, "", "COD", std::to_string(cod1WarnCount), "RAW",
+               mRawFile, 0, msg});
   }
   for (const auto &x : mDynamicModels)
     checkBus(x.bus, "DYR " + x.model);
@@ -93,6 +107,9 @@ void Reader::validate() {
   // Generator source/step-up data are not anonymous trailing fields. Preserve
   // their meanings and report what the current DPSim model path does with them.
   std::unordered_map<int, std::size_t> activeGeneratorsByBus;
+  activeGeneratorsByBus.reserve(mGenerators.size());
+  std::size_t zrzxWarnCount = 0;
+  std::size_t rmpctWarnCount = 0;
   for (const auto &g : mGenerators) {
     if (!std::isfinite(g.zrPu) || !std::isfinite(g.zxPu) ||
         !std::isfinite(g.rtPu) || !std::isfinite(g.xtPu) ||
@@ -108,32 +125,47 @@ void Reader::validate() {
     if (g.status == 1) {
       ++activeGeneratorsByBus[g.bus];
       if (std::abs(g.zrPu) > 1e-12 || std::abs(g.zxPu) > 1e-12) {
-        const std::string note =
-            "RAW ZR/ZX machine source impedance is retained as source "
-            "metadata; "
-            "the reduced-order DPSim machine is parameterized from its DYR/DYD "
-            "model, not by stamping ZSORCE as a separate network branch.";
-        mWarnings.push_back("Generator " + std::to_string(g.bus) + "/" + g.id +
-                            ": " + note);
-        addReport({"warning", g.bus, g.id, "ZR/ZX",
-                   std::to_string(g.zrPu) + " + j" + std::to_string(g.zxPu) +
-                       " pu on MBASE",
-                   "RAW", mRawFile, g.sourceLine, note});
+        ++zrzxWarnCount;
+        if (zrzxWarnCount <= kMaxPerElementWarnings) {
+          const std::string note =
+              "RAW ZR/ZX machine source impedance is retained as source "
+              "metadata; "
+              "the reduced-order DPSim machine is parameterized from its "
+              "DYR/DYD model, not by stamping ZSORCE as a separate network "
+              "branch.";
+          mWarnings.push_back("Generator " + std::to_string(g.bus) + "/" +
+                              g.id + ": " + note);
+          addReport({"warning", g.bus, g.id, "ZR/ZX",
+                     std::to_string(g.zrPu) + " + j" + std::to_string(g.zxPu) +
+                         " pu on MBASE",
+                     "RAW", mRawFile, g.sourceLine, note});
+        }
       }
       if (std::abs(g.reactiveParticipationPercent - 100.0) > 1e-9) {
-        const std::string note =
-            "Non-default RMPCT requires coordinated reactive-power sharing. "
-            "The current DPSim PF mapping does not implement that "
-            "participation "
-            "rule; topology construction will reject this record.";
-        mWarnings.push_back("Generator " + std::to_string(g.bus) + "/" + g.id +
-                            ": " + note);
-        addReport({"warning", g.bus, g.id, "RMPCT",
-                   std::to_string(g.reactiveParticipationPercent) + "%", "RAW",
-                   mRawFile, g.sourceLine, note});
+        ++rmpctWarnCount;
+        if (rmpctWarnCount <= kMaxPerElementWarnings) {
+          const std::string note =
+              "Non-default RMPCT requires coordinated reactive-power sharing. "
+              "The current DPSim PF mapping does not implement that "
+              "participation rule; topology construction rejects it under "
+              "GeneratorVoltageControlPolicy::Strict.";
+          mWarnings.push_back("Generator " + std::to_string(g.bus) + "/" +
+                              g.id + ": " + note);
+          addReport({"warning", g.bus, g.id, "RMPCT",
+                     std::to_string(g.reactiveParticipationPercent) + "%",
+                     "RAW", mRawFile, g.sourceLine, note});
+        }
       }
     }
   }
+  if (zrzxWarnCount > kMaxPerElementWarnings)
+    mWarnings.push_back(
+        std::to_string(zrzxWarnCount - kMaxPerElementWarnings) +
+        " additional generators carry RAW ZR/ZX metadata.");
+  if (rmpctWarnCount > kMaxPerElementWarnings)
+    mWarnings.push_back(
+        std::to_string(rmpctWarnCount - kMaxPerElementWarnings) +
+        " additional generators carry non-default RMPCT.");
   for (const auto &entry : activeGeneratorsByBus) {
     if (entry.second < 2)
       continue;
@@ -153,16 +185,24 @@ void Reader::validate() {
 
   // An active RAW generator without a machine model is structurally valid for
   // PF but cannot be made into a dynamic synchronous machine automatically.
+  std::size_t missingMachineWarnCount = 0;
   for (const auto &g : mGenerators) {
     if (g.status == 0)
       continue;
-    if (!hasMachineModel(g.bus, g.id))
-      mWarnings.push_back("Active RAW generator at bus " +
-                          std::to_string(g.bus) + " ID '" + g.id +
-                          "' has no in-service GEN* model in DYR/DYD; "
-                          "PF data are available, but a dynamic representation "
-                          "must be selected explicitly.");
+    if (!hasMachineModel(g.bus, g.id)) {
+      ++missingMachineWarnCount;
+      if (missingMachineWarnCount <= kMaxPerElementWarnings)
+        mWarnings.push_back("Active RAW generator at bus " +
+                            std::to_string(g.bus) + " ID '" + g.id +
+                            "' has no in-service GEN* model in DYR/DYD; "
+                            "PF data are available, but a dynamic "
+                            "representation must be selected explicitly.");
+    }
   }
+  if (missingMachineWarnCount > kMaxPerElementWarnings)
+    mWarnings.push_back(
+        std::to_string(missingMachineWarnCount - kMaxPerElementWarnings) +
+        " additional active RAW generators have no in-service GEN* model.");
 }
 
 void Reader::requireGeneratorRecord(int bus,

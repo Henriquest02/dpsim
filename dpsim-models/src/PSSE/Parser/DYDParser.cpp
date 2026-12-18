@@ -12,13 +12,98 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
-#include <map>
-#include <regex>
-#include <sstream>
 #include <stdexcept>
-#include <unordered_set>
+#include <string_view>
 
 namespace CPS::PSSE::detail {
+namespace {
+
+bool isSpace(char c) noexcept {
+  return std::isspace(static_cast<unsigned char>(c)) != 0;
+}
+
+bool isBaseNumChar(char c) noexcept {
+  return std::isdigit(static_cast<unsigned char>(c)) != 0 || c == '+' ||
+         c == '-' || c == '.' || c == 'e' || c == 'E' || c == 'd' || c == 'D';
+}
+
+/// Fast zero-allocation parser for PSLF DYD headers:
+/// MODEL BUS "NAME" BASE "ID" : TAIL
+bool parseDydHeader(std::string_view s, std::string &modelOut,
+                    std::string &busOut, std::string &nameOut,
+                    std::string &baseOut, std::string &idOut,
+                    std::string &tailOut) {
+  std::size_t i = 0;
+  const std::size_t n = s.size();
+  while (i < n && isSpace(s[i]))
+    ++i;
+  if (i >= n || !std::isalpha(static_cast<unsigned char>(s[i])))
+    return false;
+  const std::size_t m0 = i++;
+  while (i < n &&
+         (std::isalnum(static_cast<unsigned char>(s[i])) || s[i] == '_'))
+    ++i;
+  const std::size_t m1 = i;
+
+  const auto requireSpace = [&]() -> bool {
+    const std::size_t start = i;
+    while (i < n && isSpace(s[i]))
+      ++i;
+    return i > start;
+  };
+  const auto readQuoted = [&](std::string &dest) -> bool {
+    if (i >= n || s[i] != '"')
+      return false;
+    ++i;
+    const std::size_t q0 = i;
+    while (i < n && s[i] != '"')
+      ++i;
+    if (i >= n)
+      return false;
+    dest.assign(s.substr(q0, i - q0));
+    ++i;
+    return true;
+  };
+
+  if (!requireSpace())
+    return false;
+  const std::size_t b0 = i;
+  if (i < n && s[i] == '-')
+    ++i;
+  const std::size_t bd0 = i;
+  while (i < n && std::isdigit(static_cast<unsigned char>(s[i])))
+    ++i;
+  if (i == bd0)
+    return false;
+  const std::size_t b1 = i;
+
+  if (!requireSpace() || !readQuoted(nameOut) || !requireSpace())
+    return false;
+  const std::size_t v0 = i;
+  while (i < n && isBaseNumChar(s[i]))
+    ++i;
+  if (i == v0)
+    return false;
+  const std::size_t v1 = i;
+
+  if (!requireSpace() || !readQuoted(idOut))
+    return false;
+  while (i < n && isSpace(s[i]))
+    ++i;
+  if (i >= n || s[i] != ':')
+    return false;
+  ++i;
+  while (i < n && isSpace(s[i]))
+    ++i;
+
+  modelOut.assign(s.substr(m0, m1 - m0));
+  busOut.assign(s.substr(b0, b1 - b0));
+  baseOut.assign(s.substr(v0, v1 - v0));
+  tailOut.assign(s.substr(i));
+  return true;
+}
+
+} // namespace
 
 DydCase parseDydFile(const std::string &fileName, ParseDiagnostics &diag) {
   DydCase out;
@@ -29,13 +114,8 @@ DydCase parseDydFile(const std::string &fileName, ParseDiagnostics &diag) {
 
   enum class Section { None, LoadCharacteristics, GeneratorModels };
   Section section = Section::None;
-  // DYD's header carries model, bus, quoted name, model base, quoted ID,
-  // then ':' and an optional #9 parameter marker. The section is material:
-  // WLWSCC/BLWSCC load-characteristic records must never be treated as
-  // generator controllers merely because their bus and ID coincide.
-  const std::regex prefix(
-      R"REGEX(^\s*([A-Za-z][A-Za-z0-9_]*)\s+(-?\d+)\s+"([^"]*)"\s+([+\-0-9.eEdD]+)\s+"([^"]*)"\s*:\s*(.*)$)REGEX");
   std::string line;
+  std::string rawModel, rawBus, rawName, rawBase, rawId, tail;
   std::size_t lineNo = 0;
   while (std::getline(in, line)) {
     ++lineNo;
@@ -54,23 +134,19 @@ DydCase parseDydFile(const std::string &fileName, ParseDiagnostics &diag) {
         section = Section::None;
       continue;
     }
-    if (upper(t) == "MODELS")
-      continue;
-    if (upper(t) == "LODREP")
-      continue;
-    if (upper(t).find("LIST OF OUT OF SERVICE MODELS") != std::string::npos)
+    const auto u = upper(t);
+    if (u == "MODELS" || u == "LODREP" ||
+        u.find("LIST OF OUT OF SERVICE MODELS") != std::string::npos)
       continue;
 
-    std::smatch m;
-    if (!std::regex_match(t, m, prefix))
+    if (!parseDydHeader(t, rawModel, rawBus, rawName, rawBase, rawId, tail))
       continue; // DYD section delimiters and non-record metadata
 
-    const std::string model = upper(m[1].str());
-    const int bus = integer(m[2].str(), fileName);
-    const std::string objectName = trim(m[3].str());
-    const double modelBaseMVA = number(m[4].str(), fileName);
-    const std::string id = trim(m[5].str());
-    const std::string tail = m[6].str();
+    const std::string model = upper(rawModel);
+    const int bus = integer(rawBus, fileName);
+    const std::string objectName = trim(rawName);
+    const double modelBaseMVA = number(rawBase, fileName);
+    const std::string id = trim(rawId);
     const bool hasParameterBlock = tail.find("#9") != std::string::npos;
     std::string parameterText = tail;
     if (hasParameterBlock)
@@ -100,14 +176,15 @@ DydCase parseDydFile(const std::string &fileName, ParseDiagnostics &diag) {
       x.parameters = inService ? std::move(parameters) : std::vector<double>{};
       x.inService = inService;
       x.sourceLine = lineNo;
-      diag.report.push_back(
-          {"source", x.bus, x.id, x.model, x.loadName, "DYD", fileName,
-           x.sourceLine,
-           x.inService
-               ? "Load-characteristic model parsed; native dynamic-load "
-                 "mapping must explicitly choose a replacement"
-               : "Load-characteristic model listed without #9 parameter block; "
-                 "retained as out of service"});
+      if (diag.recordSourceEntries)
+        diag.report.push_back(
+            {"source", x.bus, x.id, x.model, x.loadName, "DYD", fileName,
+             x.sourceLine,
+             x.inService
+                 ? "Load-characteristic model parsed; native dynamic-load "
+                   "mapping must explicitly choose a replacement"
+                 : "Load-characteristic model listed without #9 parameter "
+                   "block; retained as out of service"});
       out.loadModels.push_back(std::move(x));
       continue;
     }
@@ -151,11 +228,12 @@ DydCase parseDydFile(const std::string &fileName, ParseDiagnostics &diag) {
           "DYD " + x.model + " at bus " + std::to_string(x.bus) +
           " has an empty numeric #9 parameter block (line " +
           std::to_string(lineNo) + ").");
-    diag.report.push_back(
-        {"source", x.bus, x.id, x.model, "", "DYD", fileName, x.sourceLine,
-         x.inService ? "Generator dynamic model record parsed and in service"
-                     : "Generator model listed without #9 parameter block; "
-                       "retained as out of service"});
+    if (diag.recordSourceEntries)
+      diag.report.push_back(
+          {"source", x.bus, x.id, x.model, "", "DYD", fileName, x.sourceLine,
+           x.inService ? "Generator dynamic model record parsed and in service"
+                       : "Generator model listed without #9 parameter block; "
+                         "retained as out of service"});
     out.models.push_back(std::move(x));
   }
   return out;

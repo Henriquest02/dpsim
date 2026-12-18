@@ -126,6 +126,29 @@ void addPSSEReader(py::module_ m) {
       .def_readonly("rate_b2_mva", &CPS::PSSE::TransformerData::rateB2MVA)
       .def_readonly("rate_c2_mva", &CPS::PSSE::TransformerData::rateC2MVA);
 
+  py::class_<CPS::PSSE::ThreeWindingTransformerData>(
+      m, "PSSEThreeWindingTransformerData")
+      .def_readonly("from_bus", &CPS::PSSE::ThreeWindingTransformerData::fromBus)
+      .def_readonly("to_bus", &CPS::PSSE::ThreeWindingTransformerData::toBus)
+      .def_readonly("third_bus",
+                    &CPS::PSSE::ThreeWindingTransformerData::thirdBus)
+      .def_readonly("id", &CPS::PSSE::ThreeWindingTransformerData::id)
+      .def_readonly("name", &CPS::PSSE::ThreeWindingTransformerData::name)
+      .def_readonly("cw", &CPS::PSSE::ThreeWindingTransformerData::cw)
+      .def_readonly("cz", &CPS::PSSE::ThreeWindingTransformerData::cz)
+      .def_readonly("cm", &CPS::PSSE::ThreeWindingTransformerData::cm)
+      .def_readonly("status", &CPS::PSSE::ThreeWindingTransformerData::status)
+      .def_readonly("r12_pu", &CPS::PSSE::ThreeWindingTransformerData::r12Pu)
+      .def_readonly("x12_pu", &CPS::PSSE::ThreeWindingTransformerData::x12Pu)
+      .def_readonly("r23_pu", &CPS::PSSE::ThreeWindingTransformerData::r23Pu)
+      .def_readonly("x23_pu", &CPS::PSSE::ThreeWindingTransformerData::x23Pu)
+      .def_readonly("r31_pu", &CPS::PSSE::ThreeWindingTransformerData::r31Pu)
+      .def_readonly("x31_pu", &CPS::PSSE::ThreeWindingTransformerData::x31Pu)
+      .def_readonly("vm_star_pu",
+                    &CPS::PSSE::ThreeWindingTransformerData::vmStarPu)
+      .def_readonly("an_star_deg",
+                    &CPS::PSSE::ThreeWindingTransformerData::anStarDeg);
+
   py::class_<CPS::PSSE::DynamicModelData>(m, "PSSEDynamicModelData")
       .def_readonly("bus", &CPS::PSSE::DynamicModelData::bus)
       .def_readonly("model", &CPS::PSSE::DynamicModelData::model)
@@ -199,6 +222,7 @@ void addPSSEReader(py::module_ m) {
       .value("Ignore", CPS::PSSE::GeneratorRepresentation::Ignore);
 
   py::enum_<CPS::PSSE::GeneratorModelKind>(m, "PSSEGeneratorModelKind")
+      .value("VBR3", CPS::PSSE::GeneratorModelKind::VBR3)
       .value("VBR4", CPS::PSSE::GeneratorModelKind::VBR4)
       .value("VBR5", CPS::PSSE::GeneratorModelKind::VBR5)
       .value("VBR6a", CPS::PSSE::GeneratorModelKind::VBR6a)
@@ -217,12 +241,42 @@ void addPSSEReader(py::module_ m) {
       .value("Error", CPS::PSSE::UnsupportedSectionPolicy::Error)
       .value("Warn", CPS::PSSE::UnsupportedSectionPolicy::Warn);
 
+  py::enum_<CPS::PSSE::ReportVerbosity>(m, "PSSEReportVerbosity")
+      .value("Full", CPS::PSSE::ReportVerbosity::Full)
+      .value("Compact", CPS::PSSE::ReportVerbosity::Compact);
+
+  py::enum_<CPS::PSSE::ThreeWindingTransformerPolicy>(
+      m, "PSSEThreeWindingTransformerPolicy")
+      .value("StarEquivalent",
+             CPS::PSSE::ThreeWindingTransformerPolicy::StarEquivalent)
+      .value("Reject", CPS::PSSE::ThreeWindingTransformerPolicy::Reject);
+
+  py::enum_<CPS::PSSE::TransformerControlPolicy>(m,
+                                                 "PSSETransformerControlPolicy")
+      .value("Strict", CPS::PSSE::TransformerControlPolicy::Strict)
+      .value(
+          "FrozenTapSnapshotWithWarning",
+          CPS::PSSE::TransformerControlPolicy::FrozenTapSnapshotWithWarning);
+
+  py::enum_<CPS::PSSE::GeneratorVoltageControlPolicy>(
+      m, "PSSEGeneratorVoltageControlPolicy")
+      .value("Strict", CPS::PSSE::GeneratorVoltageControlPolicy::Strict)
+      .value("LocalBusWithWarning",
+             CPS::PSSE::GeneratorVoltageControlPolicy::LocalBusWithWarning);
+
+  py::enum_<CPS::PSSE::ZipLoadPolicy>(m, "PSSEZipLoadPolicy")
+      .value("Reject", CPS::PSSE::ZipLoadPolicy::Reject)
+      .value("EquivalentConstantPQWithWarning",
+             CPS::PSSE::ZipLoadPolicy::EquivalentConstantPQWithWarning);
+
   py::class_<CPS::PSSE::SourceControllerMapOptions>(
       m, "PSSESourceControllerMapOptions")
       .def(py::init<>())
       .def_readwrite("use_exciter",
                      &CPS::PSSE::SourceControllerMapOptions::useExciter)
       .def_readwrite("use_pss", &CPS::PSSE::SourceControllerMapOptions::usePSS)
+      .def_readwrite("use_governor",
+                     &CPS::PSSE::SourceControllerMapOptions::useGovernor)
       .def_readwrite("simple_exciter_tr",
                      &CPS::PSSE::SourceControllerMapOptions::simpleExciterTr)
       .def_readwrite(
@@ -235,6 +289,8 @@ void addPSSEReader(py::module_ m) {
                     &CPS::PSSE::SourceControllerMapSummary::exciters)
       .def_readonly("stabilizers",
                     &CPS::PSSE::SourceControllerMapSummary::stabilizers)
+      .def_readonly("governors",
+                    &CPS::PSSE::SourceControllerMapSummary::governors)
       .def_readonly("skipped", &CPS::PSSE::SourceControllerMapSummary::skipped);
 
   py::enum_<CPS::PSSE::TransformerReferenceWinding>(
@@ -268,6 +324,19 @@ void addPSSEReader(py::module_ m) {
               o.minimumLineResistancePu.reset();
             else
               o.minimumLineResistancePu = v.cast<double>();
+          })
+      .def_property(
+          "minimum_branch_reactance_pu",
+          [](const CPS::PSSE::NumericalOptions &o) -> py::object {
+            return o.minimumBranchReactancePu
+                       ? py::cast(*o.minimumBranchReactancePu)
+                       : py::none();
+          },
+          [](CPS::PSSE::NumericalOptions &o, py::object v) {
+            if (v.is_none())
+              o.minimumBranchReactancePu.reset();
+            else
+              o.minimumBranchReactancePu = v.cast<double>();
           })
       .def_property(
           "line_capacitance_f",
@@ -334,6 +403,43 @@ void addPSSEReader(py::module_ m) {
       .def_readwrite("MinEfd", &CPS::PSSE::ExciterStaticOverride::MinEfd)
       .def_readwrite("Kbc", &CPS::PSSE::ExciterStaticOverride::Kbc);
 
+  py::class_<CPS::PSSE::ExciterDC1Override>(m, "PSSEExciterDC1Override")
+      .def(py::init<>())
+      .def_readwrite("Tr", &CPS::PSSE::ExciterDC1Override::Tr)
+      .def_readwrite("Ta", &CPS::PSSE::ExciterDC1Override::Ta)
+      .def_readwrite("Tb", &CPS::PSSE::ExciterDC1Override::Tb)
+      .def_readwrite("Tc", &CPS::PSSE::ExciterDC1Override::Tc)
+      .def_readwrite("Tef", &CPS::PSSE::ExciterDC1Override::Tef)
+      .def_readwrite("Tf", &CPS::PSSE::ExciterDC1Override::Tf)
+      .def_readwrite("Ka", &CPS::PSSE::ExciterDC1Override::Ka)
+      .def_readwrite("Kef", &CPS::PSSE::ExciterDC1Override::Kef)
+      .def_readwrite("Kf", &CPS::PSSE::ExciterDC1Override::Kf)
+      .def_readwrite("Aef", &CPS::PSSE::ExciterDC1Override::Aef)
+      .def_readwrite("Bef", &CPS::PSSE::ExciterDC1Override::Bef)
+      .def_readwrite("MaxVa", &CPS::PSSE::ExciterDC1Override::MaxVa)
+      .def_readwrite("MinVa", &CPS::PSSE::ExciterDC1Override::MinVa);
+
+  py::class_<CPS::PSSE::ExciterDC1SimpOverride>(m, "PSSEExciterDC1SimpOverride")
+      .def(py::init<>())
+      .def_readwrite("Tr", &CPS::PSSE::ExciterDC1SimpOverride::Tr)
+      .def_readwrite("Ta", &CPS::PSSE::ExciterDC1SimpOverride::Ta)
+      .def_readwrite("Tef", &CPS::PSSE::ExciterDC1SimpOverride::Tef)
+      .def_readwrite("Tf", &CPS::PSSE::ExciterDC1SimpOverride::Tf)
+      .def_readwrite("Ka", &CPS::PSSE::ExciterDC1SimpOverride::Ka)
+      .def_readwrite("Kef", &CPS::PSSE::ExciterDC1SimpOverride::Kef)
+      .def_readwrite("Kf", &CPS::PSSE::ExciterDC1SimpOverride::Kf)
+      .def_readwrite("Aef", &CPS::PSSE::ExciterDC1SimpOverride::Aef)
+      .def_readwrite("Bef", &CPS::PSSE::ExciterDC1SimpOverride::Bef)
+      .def_readwrite("MaxVa", &CPS::PSSE::ExciterDC1SimpOverride::MaxVa)
+      .def_readwrite("MinVa", &CPS::PSSE::ExciterDC1SimpOverride::MinVa);
+
+  py::class_<CPS::PSSE::ExciterST1SimpOverride>(m, "PSSEExciterST1SimpOverride")
+      .def(py::init<>())
+      .def_readwrite("Tr", &CPS::PSSE::ExciterST1SimpOverride::Tr)
+      .def_readwrite("Ka", &CPS::PSSE::ExciterST1SimpOverride::Ka)
+      .def_readwrite("MaxVa", &CPS::PSSE::ExciterST1SimpOverride::MaxVa)
+      .def_readwrite("MinVa", &CPS::PSSE::ExciterST1SimpOverride::MinVa);
+
   py::class_<CPS::PSSE::PSS1AOverride>(m, "PSSEPSS1AOverride")
       .def(py::init<>())
       .def_readwrite("Kp", &CPS::PSSE::PSS1AOverride::Kp)
@@ -358,6 +464,38 @@ void addPSSEReader(py::module_ m) {
       .def_readwrite("Tmin", &CPS::PSSE::GovernorType1Override::Tmin)
       .def_readwrite("Tmax", &CPS::PSSE::GovernorType1Override::Tmax)
       .def_readwrite("OmRef", &CPS::PSSE::GovernorType1Override::OmRef);
+
+  py::class_<CPS::PSSE::HydroTurbineGovernorOverride>(
+      m, "PSSEHydroTurbineGovernorOverride")
+      .def(py::init<>())
+      .def_readwrite("R", &CPS::PSSE::HydroTurbineGovernorOverride::R)
+      .def_readwrite("T1", &CPS::PSSE::HydroTurbineGovernorOverride::T1)
+      .def_readwrite("T2", &CPS::PSSE::HydroTurbineGovernorOverride::T2)
+      .def_readwrite("T3", &CPS::PSSE::HydroTurbineGovernorOverride::T3)
+      .def_readwrite("Pmax", &CPS::PSSE::HydroTurbineGovernorOverride::Pmax)
+      .def_readwrite("Pmin", &CPS::PSSE::HydroTurbineGovernorOverride::Pmin)
+      .def_readwrite("OmRef", &CPS::PSSE::HydroTurbineGovernorOverride::OmRef)
+      .def_readwrite("Tw", &CPS::PSSE::HydroTurbineGovernorOverride::Tw);
+
+  py::class_<CPS::PSSE::SteamTurbineGovernorOverride>(
+      m, "PSSESteamTurbineGovernorOverride")
+      .def(py::init<>())
+      .def_readwrite("R", &CPS::PSSE::SteamTurbineGovernorOverride::R)
+      .def_readwrite("T1", &CPS::PSSE::SteamTurbineGovernorOverride::T1)
+      .def_readwrite("T2", &CPS::PSSE::SteamTurbineGovernorOverride::T2)
+      .def_readwrite("T3", &CPS::PSSE::SteamTurbineGovernorOverride::T3)
+      .def_readwrite("dPmax", &CPS::PSSE::SteamTurbineGovernorOverride::dPmax)
+      .def_readwrite("dPmin", &CPS::PSSE::SteamTurbineGovernorOverride::dPmin)
+      .def_readwrite("Pmax", &CPS::PSSE::SteamTurbineGovernorOverride::Pmax)
+      .def_readwrite("Pmin", &CPS::PSSE::SteamTurbineGovernorOverride::Pmin)
+      .def_readwrite("OmRef", &CPS::PSSE::SteamTurbineGovernorOverride::OmRef)
+      .def_readwrite("Kbc", &CPS::PSSE::SteamTurbineGovernorOverride::Kbc)
+      .def_readwrite("Fhp", &CPS::PSSE::SteamTurbineGovernorOverride::Fhp)
+      .def_readwrite("Fip", &CPS::PSSE::SteamTurbineGovernorOverride::Fip)
+      .def_readwrite("Flp", &CPS::PSSE::SteamTurbineGovernorOverride::Flp)
+      .def_readwrite("Tch", &CPS::PSSE::SteamTurbineGovernorOverride::Tch)
+      .def_readwrite("Trh", &CPS::PSSE::SteamTurbineGovernorOverride::Trh)
+      .def_readwrite("Tco", &CPS::PSSE::SteamTurbineGovernorOverride::Tco);
 
   py::class_<CPS::PSSE::ReaderReportEntry>(m, "PSSEReaderReportEntry")
       .def_readonly("category", &CPS::PSSE::ReaderReportEntry::category)
@@ -384,6 +522,8 @@ void addPSSEReader(py::module_ m) {
       .def_property_readonly("generators", &CPS::PSSE::Reader::generators)
       .def_property_readonly("branches", &CPS::PSSE::Reader::branches)
       .def_property_readonly("transformers", &CPS::PSSE::Reader::transformers)
+      .def_property_readonly("three_winding_transformers",
+                             &CPS::PSSE::Reader::threeWindingTransformers)
       .def_property_readonly("dynamic_models",
                              &CPS::PSSE::Reader::dynamicModels)
       .def_property_readonly("dyd_models", &CPS::PSSE::Reader::dydModels)
@@ -450,6 +590,8 @@ void addPSSEReader(py::module_ m) {
            &CPS::PSSE::Reader::transformerPhaseShiftRad, "transformer"_a)
       .def("resolve_branch_resistance_pu",
            &CPS::PSSE::Reader::resolveBranchResistancePu, "branch"_a)
+      .def("resolve_branch_reactance_pu",
+           &CPS::PSSE::Reader::resolveBranchReactancePu, "branch"_a)
       .def("resolve_line_capacitance_f",
            &CPS::PSSE::Reader::resolveLineCapacitanceF, "branch"_a,
            "base_bus"_a)
@@ -470,6 +612,12 @@ void addPSSEReader(py::module_ m) {
                              &CPS::PSSE::Reader::controllerNumericalOptions)
       .def("set_exciter_static", &CPS::PSSE::Reader::setExciterStatic, "bus"_a,
            "machine_id"_a, "parameters"_a, "source_model"_a)
+      .def("set_exciter_dc1", &CPS::PSSE::Reader::setExciterDC1, "bus"_a,
+           "machine_id"_a, "parameters"_a, "source_model"_a)
+      .def("set_exciter_dc1_simp", &CPS::PSSE::Reader::setExciterDC1Simp,
+           "bus"_a, "machine_id"_a, "parameters"_a, "source_model"_a)
+      .def("set_exciter_st1_simp", &CPS::PSSE::Reader::setExciterST1Simp,
+           "bus"_a, "machine_id"_a, "parameters"_a, "source_model"_a)
       .def("set_pss1a", &CPS::PSSE::Reader::setPSS1A, "bus"_a, "machine_id"_a,
            "parameters"_a, "source_model"_a)
       .def("set_machine_saturation_policy",
@@ -480,8 +628,37 @@ void addPSSEReader(py::module_ m) {
       .def("set_governor_type1", &CPS::PSSE::Reader::setGovernorType1, "bus"_a,
            "machine_id"_a, "parameters"_a,
            "source_model"_a = "manual study-level parameters")
+      .def("set_hydro_turbine_governor",
+           &CPS::PSSE::Reader::setHydroTurbineGovernor, "bus"_a, "machine_id"_a,
+           "parameters"_a, "source_model"_a = "manual study-level parameters")
+      .def("set_steam_turbine_governor",
+           &CPS::PSSE::Reader::setSteamTurbineGovernor, "bus"_a, "machine_id"_a,
+           "parameters"_a, "source_model"_a = "manual study-level parameters")
       .def("set_unsupported_section_policy",
            &CPS::PSSE::Reader::setUnsupportedSectionPolicy, "policy"_a)
+      .def("set_report_verbosity", &CPS::PSSE::Reader::setReportVerbosity,
+           "verbosity"_a)
+      .def_property_readonly("report_verbosity",
+                             &CPS::PSSE::Reader::reportVerbosity)
+      .def("set_three_winding_transformer_policy",
+           &CPS::PSSE::Reader::setThreeWindingTransformerPolicy, "policy"_a,
+           "reason"_a = "")
+      .def_property_readonly("three_winding_transformer_policy",
+                             &CPS::PSSE::Reader::threeWindingTransformerPolicy)
+      .def("set_transformer_control_policy",
+           &CPS::PSSE::Reader::setTransformerControlPolicy, "policy"_a,
+           "reason"_a)
+      .def_property_readonly("transformer_control_policy",
+                             &CPS::PSSE::Reader::transformerControlPolicy)
+      .def("set_generator_voltage_control_policy",
+           &CPS::PSSE::Reader::setGeneratorVoltageControlPolicy, "policy"_a,
+           "reason"_a)
+      .def_property_readonly("generator_voltage_control_policy",
+                             &CPS::PSSE::Reader::generatorVoltageControlPolicy)
+      .def("set_zip_load_policy", &CPS::PSSE::Reader::setZipLoadPolicy,
+           "policy"_a, "reason"_a)
+      .def_property_readonly("zip_load_policy",
+                             &CPS::PSSE::Reader::zipLoadPolicy)
       .def("enable_logging", &CPS::PSSE::Reader::enableLogging, "name"_a,
            "file_level"_a = CPS::Logger::Level::info,
            "cli_level"_a = CPS::Logger::Level::off)
@@ -491,8 +668,8 @@ void addPSSEReader(py::module_ m) {
       .def("log_report", &CPS::PSSE::Reader::logReport)
       .def("map_source_controllers", &CPS::PSSE::Reader::mapSourceControllers,
            "options"_a = CPS::PSSE::SourceControllerMapOptions{},
-           "Register ExciterStatic/PSS1A overrides from the "
-           "SEXS/SCRX/EXST1/ESST1A/IEEEST records.")
+           "Register native exciter (ExciterStatic/DC1/DC1Simp), PSS1A, and "
+           "optional hydro/steam governor overrides from DYR/DYD records.")
       .def("set_default_l0_policy", &CPS::PSSE::Reader::setDefaultL0Policy,
            "policy"_a, "domain"_a = "ALL")
       .def("set_l0_policy", &CPS::PSSE::Reader::setL0Policy, "bus"_a,
@@ -556,5 +733,11 @@ void addPSSEReader(py::module_ m) {
       .def_static("branch_name", &CPS::PSSE::Reader::branchName, "from_bus"_a,
                   "to_bus"_a, "branch_id"_a)
       .def_static("transformer_name", &CPS::PSSE::Reader::transformerName,
-                  "from_bus"_a, "to_bus"_a, "transformer_id"_a);
+                  "from_bus"_a, "to_bus"_a, "transformer_id"_a)
+      .def_static("three_winding_star_node_name",
+                  &CPS::PSSE::Reader::threeWindingStarNodeName, "from_bus"_a,
+                  "to_bus"_a, "third_bus"_a, "transformer_id"_a)
+      .def_static("three_winding_leg_name",
+                  &CPS::PSSE::Reader::threeWindingLegName, "from_bus"_a,
+                  "to_bus"_a, "third_bus"_a, "transformer_id"_a, "winding"_a);
 }

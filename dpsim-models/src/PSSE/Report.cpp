@@ -162,8 +162,11 @@ std::string Reader::summary() const {
     << " branches=" << mBranches.size()
     << " (in-service=" << activeCount(mBranches) << ")"
     << " transformers=" << mTransformers.size()
-    << " (in-service=" << activeCount(mTransformers) << ")"
-    << " DYR=" << mDynamicModels.size() << " (generator=" << generatorDyrCount
+    << " (in-service=" << activeCount(mTransformers) << ")";
+  if (!mThreeWindingTransformers.empty())
+    s << " transformers3W=" << mThreeWindingTransformers.size()
+      << " (in-service=" << activeCount(mThreeWindingTransformers) << ")";
+  s << " DYR=" << mDynamicModels.size() << " (generator=" << generatorDyrCount
     << ", load=" << mDyrLoadModels.size()
     << ", unassigned=" << mUnassignedDynamicModels.size() << ")"
     << " DYD=" << (mDydModels.size() + mDydLoadModels.size())

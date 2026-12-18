@@ -107,13 +107,15 @@ reference cases in `examples/Notebooks/PSSE_Reader_Cases/` (`3MIB`, `Itaipu`,
 compiled `dpsimpy` build (PF, SP, DP, EMT, and Comparison notebooks, both with
 and without balanced bus faults).
 
-## Scalability for large grids (100–2000+ buses)
+## Scalability for large grids (100–70,000+ buses)
 
-The templates and helpers include built-in safeguards for large networks while keeping small benchmarks (6–39 buses) unchanged:
+The Reader, templates, and helpers include built-in safeguards for extreme networks while keeping small benchmarks (6–39 buses) 100% unchanged:
 
-- **Bounded diagnostics:** `print_reader_diagnostics(reader, max_entries=50, include_source=False)` prints the category counts of `reader.report` and caps displayed non-source entries and warnings so Jupyter never stalls on tens of thousands of `[source]` lines.
-- **Graphviz guard:** `display(system_pf)` (which invokes Graphviz SVG rendering) runs automatically up to `MAX_GRAPHVIZ_BUSES = 50` and is skipped with a message on larger networks, while the text summary (`type`, bus count, component count, and `topology_inventory`) always renders.
-- **Auto-capped branch logging & optional bus subset:** `MAX_BRANCH_LOGS = "auto"` logs all branches and transformers when their combined count is `<= 60` and caps larger grids to 60 (prioritizing elements incident to `FAULT_BUS`). Set `LOG_BUSES = [...]` to restrict bus-voltage logging on very large EMT runs, or `MAX_BRANCH_LOGS = None` to log all branches unconditionally.
+- **Compact report mode (C++ Reader):** Call `reader.set_report_verbosity(dpsimpy.PSSEReportVerbosity.Compact)` before `load_case()` on 10k–70k+ bus grids to omit per-element `[source]` report entries (~150–300 MB saved) while keeping all warnings, overrides, and regularizations.
+- **Three-winding transformers & multi-island grids:** Active three-winding transformers are expanded into their exact PSS/E star (T/Y) equivalent by default (`ThreeWindingTransformerPolicy.StarEquivalent`), and connected electrical islands are validated independently (one slack per island). Opt-in policies are also available for zero-impedance branches (`minimum_branch_reactance_pu`), ZIP loads (`set_zip_load_policy`), remote voltage regulation / `RMPCT` (`set_generator_voltage_control_policy`), and frozen tap snapshots (`set_transformer_control_policy`).
+- **Bounded diagnostics:** `print_reader_diagnostics(reader, max_entries=50, include_source=False)` prints the category counts of `reader.report` and caps displayed non-source entries and warnings so Jupyter never stalls.
+- **Graphviz guard & sparse PF:** `display(system_pf)` runs automatically up to `MAX_GRAPHVIZ_BUSES = 50`; Stage 1 enables `sim_pf.set_pf_solver_use_sparse(len(system_pf.nodes) > 50)` automatically on larger grids.
+- **Auto-capped logging & plots:** `MAX_BUS_LOGS = "auto"` (100), `MAX_GEN_LOGS = "auto"` (50), and `MAX_BRANCH_LOGS = "auto"` (60) log 100% of channels on small/medium cases and cap larger grids prioritizing `FAULT_BUS` + largest machines. Use `LOG_BUSES = [...]` and `LOG_DOWNSAMPLING` to tune CSV size on very large EMT runs.
 - **Unconnected `IDE=1` buses:** `connected_bus_numbers()` filters loggers, PF tables, and fault validation to buses actually present in the built `SystemTopology`.
 - **Single-step PF:** `PF_TIME_STEP = 1.0`, `PF_FINAL_TIME = 1.0` avoids redundant NRP passes.
 

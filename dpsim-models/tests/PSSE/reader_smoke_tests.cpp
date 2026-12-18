@@ -2,6 +2,7 @@
 #include <cassert>
 #include <cmath>
 #include <dpsim-models/PSSE/Reader.h>
+#include <dpsim-models/SystemTopology.h>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -1073,6 +1074,230 @@ int main(int argc, char **argv) {
     assert(neMapped.exciters == 10);
     assert(ne.reportText().find("EXST1") != std::string::npos);
     std::cout << "PASS controller mapping regressions: ESST1A and EXST1\n";
+  }
+
+  // 70k-bus readiness regressions: Compact report verbosity, active 3-winding
+  // star equivalent, multi-island slacks, and opt-in ZBR/ZIP/IREG/COD policies.
+  {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     "dpsim_psse_reader_70k_readiness";
+    std::filesystem::create_directories(dir);
+    const auto raw = dir / "features.RAW";
+    {
+      std::ofstream out(raw);
+      out << "0, 100.0, 33, 0, 0, 60.0 / test\n"
+             "Title 1\nTitle 2\n"
+             "1, 'I1_B1', 230.0, 3, 1, 1, 1, 1.0, 0.0\n"
+             "2, 'I1_B2', 115.0, 1, 1, 1, 1, 1.0, 0.0\n"
+             "3, 'I1_B3',  13.8, 1, 1, 1, 1, 1.0, 0.0\n"
+             "4, 'I1_B4', 115.0, 2, 1, 1, 1, 1.0, 0.0\n"
+             "10, 'I2_B10', 230.0, 3, 2, 1, 1, 1.0, 0.0\n"
+             "11, 'I2_B11', 230.0, 1, 2, 1, 1, 1.0, 0.0\n"
+             "0 / END OF BUS DATA, BEGIN LOAD DATA\n"
+             "2, '1', 1, 1, 1, 10.0, 2.0, 5.0, 1.0, 5.0, 1.0\n"
+             "11, '1', 1, 2, 1, 15.0, 3.0\n"
+             "0 / END OF LOAD DATA, BEGIN FIXED SHUNT DATA\n"
+             "0 / END OF FIXED SHUNT DATA, BEGIN GENERATOR DATA\n"
+             "1, '1', 20.0, 0.0, 100.0, -100.0, 1.0, 0, 100.0, 0.0, 0.1, 0.0, 0.0, 1.0, 1, 100.0\n"
+             "4, '1', 10.0, 0.0, 100.0, -100.0, 1.0, 2, 100.0, 0.0, 0.1, 0.0, 0.0, 1.0, 1, 50.0\n"
+             "10, '1', 15.0, 0.0, 100.0, -100.0, 1.0, 0, 100.0, 0.0, 0.1, 0.0, 0.0, 1.0, 1, 100.0\n"
+             "0 / END OF GENERATOR DATA, BEGIN BRANCH DATA\n"
+             "2, 4, '1', 0.0, 0.0, 0.0, 100, 100, 100, 0, 0, 0, 0, 1\n"
+             "10, 11, '1', 0.01, 0.10, 0.01, 100, 100, 100, 0, 0, 0, 0, 1\n"
+             "0 / END OF BRANCH DATA, BEGIN TRANSFORMER DATA\n"
+             "1, 2, 3, '1', 1, 1, 1, 0.0, 0.0, 2, 'T3W', 1\n"
+             "0.004, 0.08, 100.0, 0.006, 0.12, 100.0, 0.006, 0.10, 100.0, 1.0, 0.0\n"
+             "1.0, 230.0, 0.0, 100, 100, 100, 3, 0, 1.1, 0.9, 1.1, 0.9, 33, 0, 0.0, 0.0\n"
+             "1.0, 115.0, 0.0, 100, 100, 100\n"
+             "1.0, 13.8, 0.0, 100, 100, 100\n"
+             "0 / END OF TRANSFORMER DATA\nQ\n";
+    }
+    Reader compact;
+    compact.setReportVerbosity(CPS::PSSE::ReportVerbosity::Compact);
+    compact.loadCase(raw.string());
+    assert(compact.threeWindingTransformers().size() == 1);
+    // Compact mode skips per-element source entries, retaining only file summary + warnings.
+    assert(compact.report().size() < 15);
+    // Strict defaults reject ZIP, IREG/RMPCT, ZBR X=0, COD=3.
+    bool strictRejected = false;
+    try {
+      (void)compact.buildPowerFlowTopology();
+    } catch (const std::runtime_error &) {
+      strictRejected = true;
+    }
+    assert(strictRejected);
+
+    // Enable explicit opt-in policies -> multi-island + 3W star PF succeeds.
+    compact.setGeneratorVoltageControlPolicy(
+        CPS::PSSE::GeneratorVoltageControlPolicy::LocalBusWithWarning,
+        "smoke test local bus");
+    compact.setZipLoadPolicy(
+        CPS::PSSE::ZipLoadPolicy::EquivalentConstantPQWithWarning,
+        "smoke test ZIP eq");
+    compact.setTransformerControlPolicy(
+        CPS::PSSE::TransformerControlPolicy::FrozenTapSnapshotWithWarning,
+        "smoke test COD=3 snapshot");
+    CPS::PSSE::NumericalOptions numOpts;
+    numOpts.minimumBranchReactancePu = 1e-4;
+    compact.setNumericalOptions(numOpts);
+    const auto pf = compact.buildPowerFlowTopology();
+    assert(pf != nullptr);
+    // 6 real buses + 1 internal 3W star bus = 7 nodes
+    assert(pf->mNodes.size() == 7);
+    std::filesystem::remove_all(dir);
+    std::cout << "PASS 70k-bus readiness regressions: Compact report, 3W star, "
+                 "multi-island, and opt-in ZBR/ZIP/IREG/COD policies\n";
+  }
+
+  // Native cross-domain models: VBR3, GENCLS (SynchronGeneratorTrStab),
+  // ExciterDC1/DC1Simp/ST1Simp, Hydro/Steam TurbineGovernor, and series
+  // capacitive branches (X < 0) across PF, SP, DP and EMT.
+  {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     "dpsim_psse_reader_native_models";
+    std::filesystem::create_directories(dir);
+    const auto raw = dir / "native_models.RAW";
+    const auto dyr = dir / "native_models.DYR";
+    {
+      std::ofstream out(raw);
+      out << "0, 100.0, 33, 0, 0, 60.0 / test\n"
+             "Title 1\nTitle 2\n"
+             "1, 'B1_SLACK',  230.0, 3, 1, 1, 1, 1.02, 0.0\n"
+             "2, 'B2_GEN2',   230.0, 2, 1, 1, 1, 1.01, -1.0\n"
+             "3, 'B3_GEN3',   230.0, 2, 1, 1, 1, 1.01, -1.5\n"
+             "4, 'B4_CLS',    230.0, 2, 1, 1, 1, 1.00, -2.0\n"
+             "5, 'B5_LOAD',   230.0, 1, 1, 1, 1, 0.99, -3.0\n"
+             "0 / END OF BUS DATA, BEGIN LOAD DATA\n"
+             "5, '1', 1, 1, 1, 120.0, 30.0\n"
+             "0 / END OF LOAD DATA, BEGIN FIXED SHUNT DATA\n"
+             "0 / END OF FIXED SHUNT DATA, BEGIN GENERATOR DATA\n"
+             "1, '1', 40.0, 10.0, 200.0, -200.0, 1.02, 0, 100.0, 0.0, 0.2, 0.0, 0.0, 1.0, 1, 100.0\n"
+             "2, '1', 30.0,  5.0, 200.0, -200.0, 1.01, 0, 100.0, 0.0, 0.2, 0.0, 0.0, 1.0, 1, 100.0\n"
+             "3, '1', 30.0,  5.0, 200.0, -200.0, 1.01, 0, 100.0, 0.0, 0.2, 0.0, 0.0, 1.0, 1, 100.0\n"
+             "4, '1', 20.0,  5.0, 200.0, -200.0, 1.00, 0, 100.0, 0.0, 0.25, 0.0, 0.0, 1.0, 1, 100.0\n"
+             "0 / END OF GENERATOR DATA, BEGIN BRANCH DATA\n"
+             "1, 5, '1', 0.005,  0.05, 0.02, 200, 200, 200, 0, 0, 0, 0, 1\n"
+             "2, 5, '1', 0.005, -0.04, 0.02, 200, 200, 200, 0, 0, 0, 0, 1\n"
+             "3, 5, '1', 0.005,  0.05, 0.02, 200, 200, 200, 0, 0, 0, 0, 1\n"
+             "4, 5, '1', 0.005,  0.05, 0.02, 200, 200, 200, 0, 0, 0, 0, 1\n"
+             "0 / END OF BRANCH DATA, BEGIN TRANSFORMER DATA\n"
+             "0 / END OF TRANSFORMER DATA\nQ\n";
+    }
+    {
+      std::ofstream out(dyr);
+      // Bus 1: GENSAL mapped to VBR3 + EXDC1 (Tb>0 -> ExciterDC1) + IEEEG2 (Hydro)
+      out << "1 'GENSAL' '1' 6.0 0.04 0.06 4.0 1.0 1.8 1.2 0.30 0.22 0.12 0.0 0.0 /\n"
+             "1 'EXDC1'  '1' 0.02 50.0 0.05 1.0 0.2 5.0 -5.0 1.0 0.5 0.04 1.0 0.0 2.0 0.1 4.0 0.4 /\n"
+             "1 'IEEEG2' '1' 20.0 5.0 1.0 0.5 1.0 0.0 1.2 /\n"
+      // Bus 2: GENROU + IEEET1 (-> ExciterDC1Simp) + IEEEG1 (Steam)
+             "2 'GENROU' '1' 6.0 0.04 0.8 0.06 4.5 1.0 1.8 1.7 0.30 0.50 0.22 0.12 0.0 0.0 /\n"
+             "2 'IEEET1' '1' 0.02 50.0 0.05 5.0 -5.0 1.0 0.5 0.04 1.0 0.0 0.0 0.0 0.0 0.0 /\n"
+             "2 'IEEEG1' '1' 0 0 20.0 0.2 0.0 0.1 0.5 -0.5 1.0 0.0 0.3 0.3 0.0 5.0 0.4 0.0 0.5 0.3 0.0 0.0 0.0 0.0 /\n"
+      // Bus 3: GENROU + explicit ExciterST1Simp + PSS1A
+             "3 'GENROU' '1' 6.0 0.04 0.8 0.06 4.5 1.0 1.8 1.7 0.30 0.50 0.22 0.12 0.0 0.0 /\n"
+      // Bus 4: GENCLS with H=4.0 -> SynchronGeneratorTrStab
+             "4 'GENCLS' '1' 4.0 1.5 /\n";
+    }
+    Reader r;
+    r.loadCase(raw.string(), dyr.string());
+    // Bus 1 GENSAL -> VBR3 requires no Xq_t/Tq0_t overrides!
+    r.setGeneratorModelOverride(1, "1", CPS::PSSE::GeneratorModelKind::VBR3,
+                                "Native VBR3 test");
+    CPS::PSSE::L0Policy l0;
+    l0.kind = CPS::PSSE::L0PolicyKind::FromXl;
+    r.setDefaultL0Policy(l0, "ALL");
+    r.setDynamicLoadRepresentation(
+        CPS::PSSE::DynamicLoadRepresentation::ConstantImpedance, "smoke test");
+
+    CPS::PSSE::SourceControllerMapOptions mapOpts;
+    mapOpts.useExciter = true;
+    mapOpts.usePSS = true;
+    mapOpts.useGovernor = true;
+    const auto mapped = r.mapSourceControllers(mapOpts);
+    assert(mapped.exciters == 2);
+    assert(mapped.governors == 2);
+    assert(mapped.skipped == 0);
+    assert(r.exciterDC1Overrides().size() == 1);
+    assert(r.exciterDC1SimpOverrides().size() == 1);
+    assert(r.hydroGovernorOverrides().size() == 1);
+    assert(r.steamGovernorOverrides().size() == 1);
+
+    // Explicit ExciterST1Simp + PSS1A on Bus 3
+    CPS::PSSE::ExciterST1SimpOverride st1;
+    st1.Tr = 0.02;
+    st1.Ka = 50.0;
+    st1.MaxVa = 5.0;
+    st1.MinVa = -5.0;
+    r.setExciterST1Simp(3, "1", st1, "Explicit ST1Simp test");
+    CPS::PSSE::PSS1AOverride pss3;
+    pss3.Kw = 5.0;
+    pss3.Tw = 10.0;
+    pss3.T1 = 0.05;
+    pss3.T2 = 0.02;
+    pss3.T3 = 0.05;
+    pss3.T4 = 0.02;
+    pss3.Vs_max = 0.1;
+    pss3.Vs_min = -0.1;
+    r.setPSS1A(3, "1", pss3, "PSS1A with ST1Simp");
+
+    const auto pf = r.buildPowerFlowTopology();
+    assert(pf != nullptr);
+    assert(pf->mNodes.size() == 5);
+    const auto sp = r.buildDynamicTopology(CPS::Domain::SP, *pf);
+    const auto dp = r.buildDynamicTopology(CPS::Domain::DP, *pf);
+    const auto emt = r.buildDynamicTopology(CPS::Domain::EMT, *pf);
+    // 5 buses + 1 internal series R-C node for capacitive branch 2-5
+    assert(sp->mNodes.size() == 6);
+    assert(dp->mNodes.size() == 6);
+    assert(emt->mNodes.size() == 6);
+    assert(sp->node<CPS::TopologicalNode>("PSSE_BRANCH_2_5_1_SER_NODE") !=
+           nullptr);
+    assert(dp->node<CPS::TopologicalNode>("PSSE_BRANCH_2_5_1_SER_NODE") !=
+           nullptr);
+    assert(emt->node<CPS::TopologicalNode>("PSSE_BRANCH_2_5_1_SER_NODE") !=
+           nullptr);
+
+    // GENCLS with non-zero ZR must be rejected (SP/DP ignore Rs, EMT does not).
+    {
+      const auto badRaw = dir / "gencls_bad_zr.RAW";
+      const auto badDyr = dir / "gencls_bad_zr.DYR";
+      {
+        std::ofstream out(badRaw);
+        out << "0, 100.0, 33, 0, 0, 60.0 / test\nTitle 1\nTitle 2\n"
+               "1, 'B1', 230.0, 3, 1, 1, 1, 1.0, 0.0\n"
+               "2, 'B2', 230.0, 1, 1, 1, 1, 1.0, 0.0\n"
+               "0 / END OF BUS DATA, BEGIN LOAD DATA\n"
+               "2, '1', 1, 1, 1, 20.0, 5.0\n"
+               "0 / END OF LOAD DATA, BEGIN FIXED SHUNT DATA\n"
+               "0 / END OF FIXED SHUNT DATA, BEGIN GENERATOR DATA\n"
+               "1, '1', 20.0, 5.0, 100.0, -100.0, 1.0, 0, 100.0, 0.01, 0.2, 0.0, 0.0, 1.0, 1, 100.0\n"
+               "0 / END OF GENERATOR DATA, BEGIN BRANCH DATA\n"
+               "1, 2, '1', 0.01, 0.05, 0.0, 100, 100, 100, 0, 0, 0, 0, 1\n"
+               "0 / END OF BRANCH DATA, BEGIN TRANSFORMER DATA\n"
+               "0 / END OF TRANSFORMER DATA\nQ\n";
+      }
+      {
+        std::ofstream out(badDyr);
+        out << "1 'GENCLS' '1' 4.0 1.0 /\n";
+      }
+      Reader bad;
+      bad.loadCase(badRaw.string(), badDyr.string());
+      bad.setDynamicLoadRepresentation(
+          CPS::PSSE::DynamicLoadRepresentation::ConstantImpedance, "test");
+      const auto badPf = bad.buildPowerFlowTopology();
+      bool zrRejected = false;
+      try {
+        (void)bad.buildDynamicTopology(CPS::Domain::SP, *badPf);
+      } catch (const std::runtime_error &e) {
+        zrRejected = std::string(e.what()).find("ZR") != std::string::npos;
+      }
+      assert(zrRejected);
+    }
+
+    std::filesystem::remove_all(dir);
+    std::cout << "PASS native cross-domain models: VBR3, GENCLS (TrStab), "
+                 "ExciterDC1/DC1Simp/ST1Simp, Hydro/Steam governors, and "
+                 "series capacitive branch (X < 0) across PF/SP/DP/EMT\n";
   }
   return 0;
 }

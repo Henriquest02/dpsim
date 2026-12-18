@@ -18,6 +18,7 @@ namespace CPS::PSSE::detail {
 /// Diagnostics collected while parsing. A single instance is shared by the RAW,
 /// DYR and DYD parsers so that warning and provenance order is preserved.
 struct ParseDiagnostics {
+  bool recordSourceEntries = true;
   std::vector<std::string> warnings;
   std::vector<ReaderReportEntry> report;
 };

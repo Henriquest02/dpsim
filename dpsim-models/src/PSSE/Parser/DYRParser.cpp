@@ -12,13 +12,69 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
-#include <map>
-#include <regex>
-#include <sstream>
 #include <stdexcept>
-#include <unordered_set>
+#include <string_view>
 
 namespace CPS::PSSE::detail {
+namespace {
+
+bool isSpace(char c) noexcept {
+  return std::isspace(static_cast<unsigned char>(c)) != 0;
+}
+
+/// Fast zero-allocation equivalent of:
+/// ^\s*[+-]?\d+(?:\s*,\s*|\s+)(?:'[^']*'|[^,\s/]+)(?:\s*,\s*|\s+)(?:'[^']*'|[^,\s/]+)(?:\s|,|$)
+bool startsLikeDyrRecord(std::string_view s) noexcept {
+  std::size_t i = 0;
+  const std::size_t n = s.size();
+  while (i < n && isSpace(s[i]))
+    ++i;
+  if (i < n && (s[i] == '+' || s[i] == '-'))
+    ++i;
+  const std::size_t digitStart = i;
+  while (i < n && std::isdigit(static_cast<unsigned char>(s[i])))
+    ++i;
+  if (i == digitStart)
+    return false;
+
+  const auto consumeDelimiter = [&]() -> bool {
+    const std::size_t start = i;
+    while (i < n && isSpace(s[i]))
+      ++i;
+    if (i < n && s[i] == ',') {
+      ++i;
+      while (i < n && isSpace(s[i]))
+        ++i;
+      return true;
+    }
+    return i > start;
+  };
+  const auto consumeToken = [&]() -> bool {
+    if (i >= n)
+      return false;
+    if (s[i] == '\'') {
+      ++i;
+      while (i < n && s[i] != '\'')
+        ++i;
+      if (i >= n)
+        return false;
+      ++i; // closing quote
+      return true;
+    }
+    const std::size_t start = i;
+    while (i < n && !isSpace(s[i]) && s[i] != ',' && s[i] != '/')
+      ++i;
+    return i > start;
+  };
+
+  if (!consumeDelimiter() || !consumeToken())
+    return false;
+  if (!consumeDelimiter() || !consumeToken())
+    return false;
+  return i == n || isSpace(s[i]) || s[i] == ',';
+}
+
+} // namespace
 
 std::vector<DynamicModelData> parseDyrFile(const std::string &fileName,
                                            ParseDiagnostics &diag) {
@@ -29,12 +85,6 @@ std::vector<DynamicModelData> parseDyrFile(const std::string &fileName,
 
   std::string line, record;
   std::size_t lineNo = 0, recordLine = 0;
-  // PSS/E records normally quote the model and machine ID, but valid exports
-  // from other tools may leave either token unquoted. The tokenizer below is
-  // the authority for the full record; this expression only detects whether
-  // text after a slash begins another record on the same physical line.
-  const std::regex recordStart(
-      R"(^\s*[+-]?\d+(?:\s*,\s*|\s+)(?:'[^']*'|[^,\s/]+)(?:\s*,\s*|\s+)(?:'[^']*'|[^,\s/]+)(?:\s|,|$))");
   const auto parseRecord = [&](const std::string &text,
                                std::size_t sourceLine) {
     const auto tokens = tokenizeRecord(text);
@@ -48,9 +98,10 @@ std::vector<DynamicModelData> parseDyrFile(const std::string &fileName,
     model.sourceLine = sourceLine;
     model.parameters =
         numericTail(tokens, 3, fileName + ":" + std::to_string(sourceLine));
-    diag.report.push_back({"source", model.bus, model.id, model.model, "",
-                           "DYR", fileName, model.sourceLine,
-                           "Dynamic model record parsed"});
+    if (diag.recordSourceEntries)
+      diag.report.push_back({"source", model.bus, model.id, model.model, "",
+                             "DYR", fileName, model.sourceLine,
+                             "Dynamic model record parsed"});
     out.push_back(std::move(model));
   };
 
@@ -64,7 +115,7 @@ std::vector<DynamicModelData> parseDyrFile(const std::string &fileName,
     // bus/model/ID prefix may start a DYR record. Do this before searching
     // for '/' so comment text is never passed to parseRecord(). An active
     // record still accepts ordinary multiline continuation text.
-    if (record.empty() && !std::regex_search(trimmedLine, recordStart))
+    if (record.empty() && !startsLikeDyrRecord(trimmedLine))
       continue;
 
     std::size_t cursor = 0;
@@ -94,7 +145,7 @@ std::vector<DynamicModelData> parseDyrFile(const std::string &fileName,
           // prefix can begin one; free-form comments between records must
           // not become a phantom record that fails at EOF.
           if (record.empty()) {
-            if (!std::regex_search(trimmedTail, recordStart))
+            if (!startsLikeDyrRecord(trimmedTail))
               break;
             recordLine = lineNo;
           }
@@ -120,7 +171,7 @@ std::vector<DynamicModelData> parseDyrFile(const std::string &fileName,
       // do not scan slashes inside a trailing comment as additional record
       // delimiters.
       const std::string remaining = line.substr(cursor);
-      if (trim(remaining).empty() || !std::regex_search(remaining, recordStart))
+      if (trim(remaining).empty() || !startsLikeDyrRecord(remaining))
         break;
       recordLine = lineNo;
     }

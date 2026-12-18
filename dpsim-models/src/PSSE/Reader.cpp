@@ -34,11 +34,14 @@ void Reader::loadCase(const std::string &rawFile, const std::string &dyrFile,
   // Reader holding half of the new network or destroy a previously loaded case.
   Reader parsed;
   parsed.mUnsupportedSectionPolicy = mUnsupportedSectionPolicy;
+  parsed.mReportVerbosity = mReportVerbosity;
+  parsed.mThreeWindingTransformerPolicy = mThreeWindingTransformerPolicy;
   parsed.mRawFile = rawFile;
   parsed.mDyrFile = dyrFile;
   parsed.mDydFile = dydFile;
 
   detail::ParseDiagnostics diag;
+  diag.recordSourceEntries = (mReportVerbosity == ReportVerbosity::Full);
   auto raw = detail::parseRawFile(rawFile, mUnsupportedSectionPolicy, diag);
   parsed.mBaseMVA = raw.baseMVA;
   parsed.mFrequencyHz = raw.frequencyHz;
@@ -49,6 +52,7 @@ void Reader::loadCase(const std::string &rawFile, const std::string &dyrFile,
   parsed.mGenerators = std::move(raw.generators);
   parsed.mBranches = std::move(raw.branches);
   parsed.mTransformers = std::move(raw.transformers);
+  parsed.mThreeWindingTransformers = std::move(raw.threeWindingTransformers);
   if (!dyrFile.empty())
     parsed.mDynamicModels = detail::parseDyrFile(dyrFile, diag);
   if (!dydFile.empty()) {
@@ -115,9 +119,10 @@ void Reader::buildIndices() {
   // families; otherwise preserve the record as unassigned and refuse dynamic
   // construction later rather than silently attaching it to the wrong device.
   const std::unordered_set<std::string> generatorControllerModels = {
-      "SEXS",  "SCRX",    "EXST1",  "ESST1A", "IEEEST", "TGOV1",  "GAST",
-      "HYGOV", "IEEEG1",  "IEEET1", "IEEET2", "IEEET3", "IEEET5", "IEEET6",
-      "GGOV1", "GGOV1DU", "IEEEG2", "PSS1A",  "PSS2A",  "PSS2B",  "PSS4B"};
+      "SEXS",   "SCRX",    "EXST1",  "ESST1A", "EXDC1",  "ESDC1A",
+      "IEEET1", "IEEET2",  "IEEET3", "IEEET5", "IEEET6", "IEEEST",
+      "TGOV1",  "GAST",    "HYGOV",  "IEEEG1", "IEEEG2", "IEEEG3",
+      "GGOV1",  "GGOV1DU", "PSS1A",  "PSS2A",  "PSS2B",  "PSS4B"};
   const std::unordered_set<std::string> loadModelNames = {
       "CIM5BL", "CIM6BL", "CLOD",  "CLOD2",  "IEELBL", "LD1PAC", "LD1PVA",
       "LDFRBL", "LDSHBL", "LDMPR", "USRLOD", "MOTOR",  "CMPLDW"};
@@ -158,13 +163,15 @@ void Reader::buildIndices() {
       mDyrLoadModels.push_back({record.bus, record.model, record.id,
                                 record.parameters, loadIt->second,
                                 record.sourceLine});
-      mReport.push_back(
-          {"source", record.bus, record.id, record.model, "", "DYR", mDyrFile,
-           record.sourceLine,
-           loadIt->second
-               ? "DYR load model associated with an in-service RAW LOAD record"
-               : "DYR load model retained for an out-of-service RAW LOAD "
-                 "record"});
+      if (mReportVerbosity == ReportVerbosity::Full)
+        mReport.push_back(
+            {"source", record.bus, record.id, record.model, "", "DYR", mDyrFile,
+             record.sourceLine,
+             loadIt->second
+                 ? "DYR load model associated with an in-service RAW LOAD "
+                   "record"
+                 : "DYR load model retained for an out-of-service RAW LOAD "
+                   "record"});
     } else {
       mUnassignedDynamicModels.push_back(record);
       const std::string message =
@@ -178,6 +185,7 @@ void Reader::buildIndices() {
     }
   }
 
+  mDydByMachine.reserve(mDydModels.size());
   for (std::size_t i = 0; i < mDydModels.size(); ++i)
     mDydByMachine[{mDydModels[i].bus, normalizeId(mDydModels[i].id)}].push_back(
         i);
@@ -217,6 +225,7 @@ std::vector<int> Reader::busNumbers() const {
 }
 std::vector<int> Reader::generatorBuses() const {
   std::vector<int> out;
+  out.reserve(mGenerators.size());
   for (const auto &g : mGenerators)
     if (g.status)
       out.push_back(g.bus);
@@ -224,6 +233,7 @@ std::vector<int> Reader::generatorBuses() const {
 }
 std::vector<int> Reader::loadBuses(bool activeOnly) const {
   std::vector<int> out;
+  out.reserve(mLoads.size());
   for (const auto &l : mLoads)
     if (!activeOnly || l.status)
       out.push_back(l.bus);
@@ -664,6 +674,201 @@ double Reader::resolveBranchResistancePu(const BranchData &branch) const {
   return std::max(branch.rPu, floor);
 }
 
+double Reader::resolveBranchReactancePu(const BranchData &branch) const {
+  if (!std::isfinite(branch.xPu))
+    throw std::invalid_argument(
+        "PSSE Reader: branch reactance in the RAW source must be finite.");
+  if (branch.xPu < 0.0)
+    return branch.xPu; // series capacitive branch: native R-C model in PF/SP/DP/EMT
+  if (branch.xPu > 0.0) {
+    if (mNumericalOptions.minimumBranchReactancePu)
+      return std::max(branch.xPu, *mNumericalOptions.minimumBranchReactancePu);
+    return branch.xPu;
+  }
+  if (mNumericalOptions.minimumBranchReactancePu)
+    return *mNumericalOptions.minimumBranchReactancePu;
+  throw std::runtime_error(
+      "PSSE topology builder: zero branch X at " +
+      std::to_string(branch.fromBus) + "-" + std::to_string(branch.toBus) +
+      "/" + branch.id +
+      "; set NumericalOptions.minimumBranchReactancePu for zero-impedance "
+      "branches");
+}
+
+std::pair<double, double> Reader::resolveLoadPowerMWMvar(const LoadData &load,
+                                                         double vmPu) const {
+  const bool hasZip = std::abs(load.ipMW) > 0.0 || std::abs(load.iqMvar) > 0.0 ||
+                      std::abs(load.ypMW) > 0.0 || std::abs(load.yqMvar) > 0.0;
+  if (!hasZip)
+    return {load.pMW, load.qMvar};
+  if (mZipLoadPolicy == ZipLoadPolicy::Reject)
+    throw std::runtime_error(
+        "PSSE topology builder: ZIP load " + std::to_string(load.bus) + "/" +
+        load.id +
+        " contains IP/IQ/YP/YQ terms; native SP ZIP mapping "
+        "is not implemented, so the load was not approximated "
+        "(call setZipLoadPolicy(EquivalentConstantPQWithWarning, reason) to "
+        "evaluate an explicit operating-point constant-PQ equivalent)");
+  if (!std::isfinite(vmPu) || vmPu <= 0.0)
+    throw std::runtime_error(
+        "PSSE Reader: invalid bus voltage magnitude while evaluating ZIP load "
+        "at bus " +
+        std::to_string(load.bus));
+  const double pEq = load.pMW + load.ipMW * vmPu + load.ypMW * vmPu * vmPu;
+  const double qEq = load.qMvar + load.iqMvar * vmPu + load.yqMvar * vmPu * vmPu;
+  return {pEq, qEq};
+}
+
+bool Reader::isTransformerControlSupported(int controlCode, int tapTable,
+                                           double loadDropR,
+                                           double loadDropX) const {
+  if (mTransformerControlPolicy ==
+      TransformerControlPolicy::FrozenTapSnapshotWithWarning)
+    return true;
+  return (controlCode == 0 || controlCode == 1) && tapTable == 0 &&
+         std::abs(loadDropR) <= 1e-12 && std::abs(loadDropX) <= 1e-12;
+}
+
+Reader::ThreeWindingStarModel
+Reader::buildThreeWindingStarModel(const ThreeWindingTransformerData &t) const {
+  const std::string lbl = "three-winding transformer " +
+                          std::to_string(t.fromBus) + "-" +
+                          std::to_string(t.toBus) + "-" +
+                          std::to_string(t.thirdBus) + "/" + t.id;
+  if (t.cz < 1 || t.cz > 3)
+    throw std::runtime_error("PSSE Reader: unsupported CZ=" +
+                             std::to_string(t.cz) + " on " + lbl);
+  if (t.cw < 1 || t.cw > 3)
+    throw std::runtime_error("PSSE Reader: unsupported CW=" +
+                             std::to_string(t.cw) + " on " + lbl);
+  if (t.cm < 1 || t.cm > 2)
+    throw std::runtime_error("PSSE Reader: unsupported CM=" +
+                             std::to_string(t.cm) + " on " + lbl);
+
+  const auto pairToSystemPu = [&](double rIn, double xIn,
+                                  double sbasePairMVA) -> std::pair<double, double> {
+    if (!std::isfinite(rIn) || !std::isfinite(xIn))
+      throw std::runtime_error("PSSE Reader: non-finite impedance on " + lbl);
+    const double sPair = sbasePairMVA > 0.0 ? sbasePairMVA : mBaseMVA;
+    if (t.cz == 1)
+      return {rIn, xIn};
+    if (t.cz == 2) {
+      const double scale = mBaseMVA / sPair;
+      return {rIn * scale, xIn * scale};
+    }
+    // CZ=3: rIn is 3-phase load loss [W], xIn is |Z| [pu] on sPair
+    if (rIn < 0.0 || xIn <= 0.0)
+      throw std::runtime_error("PSSE Reader: invalid CZ=3 data on " + lbl);
+    const double rPuPair = rIn / (sPair * 1e6);
+    if (rPuPair > xIn + 1e-12)
+      throw std::runtime_error(
+          "PSSE Reader: CZ=3 load-loss R exceeds |Z| on " + lbl);
+    const double xPuPair = std::sqrt(std::max(0.0, xIn * xIn - rPuPair * rPuPair));
+    const double scale = mBaseMVA / sPair;
+    return {rPuPair * scale, xPuPair * scale};
+  };
+
+  const auto z12 = pairToSystemPu(t.r12Pu, t.x12Pu, t.sbase12MVA);
+  const auto z23 = pairToSystemPu(t.r23Pu, t.x23Pu, t.sbase23MVA);
+  const auto z31 = pairToSystemPu(t.r31Pu, t.x31Pu, t.sbase31MVA);
+
+  ThreeWindingStarModel out;
+  out.starBaseKV = effectiveBaseKV(t.fromBus);
+  out.vmStarPu = (std::isfinite(t.vmStarPu) && t.vmStarPu > 0.0) ? t.vmStarPu : 1.0;
+  out.anStarDeg = std::isfinite(t.anStarDeg) ? t.anStarDeg : 0.0;
+
+  // Star-equivalent leg impedances on system Sbase
+  const double rStar[3] = {
+      0.5 * (z12.first + z31.first - z23.first),
+      0.5 * (z12.first + z23.first - z31.first),
+      0.5 * (z23.first + z31.first - z12.first),
+  };
+  const double xStar[3] = {
+      0.5 * (z12.second + z31.second - z23.second),
+      0.5 * (z12.second + z23.second - z31.second),
+      0.5 * (z23.second + z31.second - z12.second),
+  };
+
+  const int extBuses[3] = {t.fromBus, t.toBus, t.thirdBus};
+  const double windv[3] = {t.winding1Pu, t.winding2Pu, t.winding3Pu};
+  const double nomv[3] = {t.nominal1KV, t.nominal2KV, t.nominal3KV};
+  const double angDeg[3] = {t.angle1Deg, t.angle2Deg, t.angle3Deg};
+  const int cod[3] = {t.winding1ControlCode, t.winding2ControlCode,
+                      t.winding3ControlCode};
+  const int tab[3] = {t.winding1TapTable, t.winding2TapTable,
+                      t.winding3TapTable};
+  const double cr[3] = {t.winding1LoadDropR, t.winding2LoadDropR,
+                        t.winding3LoadDropR};
+  const double cx[3] = {t.winding1LoadDropX, t.winding2LoadDropX,
+                        t.winding3LoadDropX};
+  // PSS/E STAT: 1=all active, 2=W2 OOS, 3=W3 OOS, 4=W1 OOS
+  const bool activeWinding[3] = {t.status != 4, t.status != 2, t.status != 3};
+
+  for (int i = 0; i < 3; ++i) {
+    ThreeWindingStarLeg leg;
+    leg.externalBus = extBuses[i];
+    leg.windingNumber = i + 1;
+    leg.active = activeWinding[i];
+    leg.extBusBaseKV = effectiveBaseKV(extBuses[i]);
+    if (t.cw == 1)
+      leg.windingExtKV = windv[i] * leg.extBusBaseKV;
+    else if (t.cw == 2)
+      leg.windingExtKV = windv[i];
+    else {
+      const double nb = nomv[i] > 0.0 ? nomv[i] : leg.extBusBaseKV;
+      leg.windingExtKV = windv[i] * nb;
+    }
+    if (!std::isfinite(angDeg[i]) || angDeg[i] <= -180.0 || angDeg[i] > 180.0)
+      throw std::runtime_error("PSSE Reader: invalid ANG on " + lbl);
+    leg.angleRad = Math::degToRad(angDeg[i]);
+    leg.controlCode = cod[i];
+    leg.tapTable = tab[i];
+    leg.loadDropR = cr[i];
+    leg.loadDropX = cx[i];
+
+    double rLeg = rStar[i];
+    double xLeg = xStar[i];
+    if (rLeg < 0.0 && std::abs(rLeg) <= 1e-9)
+      rLeg = 0.0;
+    if (mNumericalOptions.minimumLineResistancePu && rLeg >= 0.0)
+      rLeg = std::max(rLeg, *mNumericalOptions.minimumLineResistancePu);
+    if (leg.active) {
+      if (rLeg < 0.0)
+        throw std::runtime_error("PSSE Reader: negative star-equivalent R on " +
+                                 lbl + " winding " + std::to_string(i + 1));
+      if (xLeg <= 0.0) {
+        if (mNumericalOptions.minimumBranchReactancePu &&
+            xLeg >= -1e-9) {
+          xLeg = *mNumericalOptions.minimumBranchReactancePu;
+        } else {
+          throw std::runtime_error(
+              "PSSE Reader: non-positive star-equivalent X (" +
+              std::to_string(xLeg) + " pu) on " + lbl + " winding " +
+              std::to_string(i + 1) +
+              "; DPsim Transformer requires positive leakage inductance");
+        }
+      }
+    }
+    leg.rStarPu = rLeg;
+    leg.xStarPu = xLeg;
+    out.legs[i] = leg;
+  }
+
+  // Magnetizing admittance at Winding 1 (exact same CM=1/2 semantics)
+  TransformerData magProxy;
+  magProxy.fromBus = t.fromBus;
+  magProxy.toBus = t.toBus;
+  magProxy.cm = t.cm;
+  magProxy.mag1Pu = t.mag1Pu;
+  magProxy.mag2Pu = t.mag2Pu;
+  magProxy.impedanceBaseMVA = t.sbase12MVA;
+  magProxy.nominal1KV = t.nominal1KV;
+  const auto mag = transformerMagnetizingAdmittanceS(magProxy);
+  out.mag1S = mag.first;
+  out.mag2S = mag.second;
+  return out;
+}
+
 double Reader::resolveLineCapacitanceF(const BranchData &branch,
                                        int baseBus) const {
   if (mNumericalOptions.lineCapacitanceF)
@@ -721,6 +926,12 @@ void Reader::setNumericalOptions(const NumericalOptions &options) {
                                   " must be finite and non-negative.");
   };
   check(options.minimumLineResistancePu, "minimumLineResistancePu");
+  if (options.minimumBranchReactancePu &&
+      (!std::isfinite(*options.minimumBranchReactancePu) ||
+       *options.minimumBranchReactancePu <= 0.0))
+    throw std::invalid_argument(
+        "PSSE Reader: minimumBranchReactancePu must be finite and strictly "
+        "positive.");
   check(options.lineCapacitanceF, "lineCapacitanceF");
   check(options.lineShuntConductanceS, "lineShuntConductanceS");
   check(options.fixedShuntConductanceS, "fixedShuntConductanceS");
@@ -733,9 +944,84 @@ void Reader::setNumericalOptions(const NumericalOptions &options) {
                  "in the source file"});
   };
   note("minimumLineResistancePu", options.minimumLineResistancePu);
+  note("minimumBranchReactancePu", options.minimumBranchReactancePu);
   note("lineCapacitanceF", options.lineCapacitanceF);
   note("lineShuntConductanceS", options.lineShuntConductanceS);
   note("fixedShuntConductanceS", options.fixedShuntConductanceS);
+}
+
+void Reader::setThreeWindingTransformerPolicy(
+    ThreeWindingTransformerPolicy policy, const std::string &reason) {
+  if (policy != ThreeWindingTransformerPolicy::StarEquivalent &&
+      policy != ThreeWindingTransformerPolicy::Reject)
+    throw std::invalid_argument(
+        "PSSE Reader: invalid three-winding transformer policy.");
+  mThreeWindingTransformerPolicy = policy;
+  const char *name =
+      policy == ThreeWindingTransformerPolicy::StarEquivalent
+          ? "StarEquivalent"
+          : "Reject";
+  addReport({"override", 0, "", "ThreeWindingTransformerPolicy", name,
+             "Override", "", 0,
+             reason.empty() ? "Three-winding transformer expansion policy"
+                            : reason});
+}
+
+void Reader::setTransformerControlPolicy(TransformerControlPolicy policy,
+                                         const std::string &reason) {
+  if (policy != TransformerControlPolicy::Strict &&
+      policy != TransformerControlPolicy::FrozenTapSnapshotWithWarning)
+    throw std::invalid_argument(
+        "PSSE Reader: invalid transformer control policy.");
+  if (policy == TransformerControlPolicy::FrozenTapSnapshotWithWarning &&
+      reason.empty())
+    throw std::invalid_argument(
+        "PSSE Reader: FrozenTapSnapshotWithWarning requires a study rationale.");
+  mTransformerControlPolicy = policy;
+  mTransformerControlPolicyReason = reason;
+  const char *name =
+      policy == TransformerControlPolicy::Strict
+          ? "Strict"
+          : "FrozenTapSnapshotWithWarning";
+  addReport({"override", 0, "", "TransformerControlPolicy", name, "Override",
+             "", 0, reason});
+}
+
+void Reader::setGeneratorVoltageControlPolicy(
+    GeneratorVoltageControlPolicy policy, const std::string &reason) {
+  if (policy != GeneratorVoltageControlPolicy::Strict &&
+      policy != GeneratorVoltageControlPolicy::LocalBusWithWarning)
+    throw std::invalid_argument(
+        "PSSE Reader: invalid generator voltage control policy.");
+  if (policy == GeneratorVoltageControlPolicy::LocalBusWithWarning &&
+      reason.empty())
+    throw std::invalid_argument(
+        "PSSE Reader: LocalBusWithWarning requires a study rationale.");
+  mGeneratorVoltageControlPolicy = policy;
+  mGeneratorVoltageControlPolicyReason = reason;
+  const char *name =
+      policy == GeneratorVoltageControlPolicy::Strict
+          ? "Strict"
+          : "LocalBusWithWarning";
+  addReport({"override", 0, "", "GeneratorVoltageControlPolicy", name,
+             "Override", "", 0, reason});
+}
+
+void Reader::setZipLoadPolicy(ZipLoadPolicy policy, const std::string &reason) {
+  if (policy != ZipLoadPolicy::Reject &&
+      policy != ZipLoadPolicy::EquivalentConstantPQWithWarning)
+    throw std::invalid_argument("PSSE Reader: invalid ZIP load policy.");
+  if (policy == ZipLoadPolicy::EquivalentConstantPQWithWarning &&
+      reason.empty())
+    throw std::invalid_argument(
+        "PSSE Reader: EquivalentConstantPQWithWarning requires a rationale.");
+  mZipLoadPolicy = policy;
+  mZipLoadPolicyReason = reason;
+  const char *name =
+      policy == ZipLoadPolicy::Reject ? "Reject"
+                                      : "EquivalentConstantPQWithWarning";
+  addReport({"override", 0, "", "ZipLoadPolicy", name, "Override", "", 0,
+             reason});
 }
 
 void Reader::setControllerNumericalOptions(
@@ -778,14 +1064,125 @@ void Reader::setExciterStatic(int bus, const std::string &machineId,
   if (p.MinEfd > p.MaxEfd)
     throw std::invalid_argument(
         "PSSE Reader: ExciterStatic MinEfd cannot exceed MaxEfd.");
+  mExciterDC1Overrides.erase(key);
+  mExciterDC1SimpOverrides.erase(key);
+  mExciterST1SimpOverrides.erase(key);
   mExciterOverrides[key] = p;
-  reportControllerOverrideSources(bus, machineId,
-                                  {"SEXS", "SCRX", "EXST1", "ESST1A"},
-                                  "ExciterStatic", sourceModel);
+  reportControllerOverrideSources(
+      bus, machineId,
+      {"SEXS", "SCRX", "EXST1", "ESST1A", "IEEET1", "EXDC1", "ESDC1A"},
+      "ExciterStatic", sourceModel);
   addReport({"override", bus, machineId, "ExciterStatic", sourceModel,
              "Override", "", 0,
              "Explicit source-model approximation; not an automatic model "
              "equivalence"});
+}
+
+void Reader::setExciterDC1(int bus, const std::string &machineId,
+                           const ExciterDC1Override &p,
+                           const std::string &sourceModel) {
+  if (sourceModel.empty())
+    throw std::invalid_argument(
+        "PSSE Reader: ExciterDC1 override must document its source model.");
+  requireGeneratorRecord(bus, machineId);
+  const MachineKey key{bus, normalizeId(machineId)};
+  const double values[] = {p.Tr, p.Ta,  p.Tb,  p.Tc,    p.Tef,   p.Tf,  p.Ka,
+                           p.Kef, p.Kf, p.Aef, p.Bef, p.MaxVa, p.MinVa};
+  for (double v : values)
+    if (!std::isfinite(v))
+      throw std::invalid_argument(
+          "PSSE Reader: ExciterDC1 override contains a non-finite value.");
+  if (p.Tr <= 0.0 || p.Ta <= 0.0 || p.Tb <= 0.0 || p.Tc < 0.0 || p.Tef <= 0.0 ||
+      p.Tf <= 0.0)
+    throw std::invalid_argument(
+        "PSSE Reader: ExciterDC1 requires Tr/Ta/Tb/Tef/Tf > 0 and Tc >= 0 "
+        "(DPSim uses Tr, Ta, Tb, Tef and Tf as divisors).");
+  if (std::abs(p.Ka) <= 1e-12)
+    throw std::invalid_argument(
+        "PSSE Reader: ExciterDC1 Ka must be non-zero.");
+  if (p.MinVa > p.MaxVa)
+    throw std::invalid_argument(
+        "PSSE Reader: ExciterDC1 MinVa cannot exceed MaxVa.");
+  mExciterOverrides.erase(key);
+  mExciterDC1SimpOverrides.erase(key);
+  mExciterST1SimpOverrides.erase(key);
+  mExciterDC1Overrides[key] = p;
+  reportControllerOverrideSources(
+      bus, machineId,
+      {"SEXS", "SCRX", "EXST1", "ESST1A", "IEEET1", "EXDC1", "ESDC1A"},
+      "ExciterDC1", sourceModel);
+  addReport({"override", bus, machineId, "ExciterDC1", sourceModel, "Override",
+             "", 0, "Native DPsim ExciterDC1 parameters"});
+}
+
+void Reader::setExciterDC1Simp(int bus, const std::string &machineId,
+                               const ExciterDC1SimpOverride &p,
+                               const std::string &sourceModel) {
+  if (sourceModel.empty())
+    throw std::invalid_argument(
+        "PSSE Reader: ExciterDC1Simp override must document its source model.");
+  requireGeneratorRecord(bus, machineId);
+  const MachineKey key{bus, normalizeId(machineId)};
+  const double values[] = {p.Tr,  p.Ta,  p.Tef, p.Tf,    p.Ka,   p.Kef,
+                           p.Kf,  p.Aef, p.Bef, p.MaxVa, p.MinVa};
+  for (double v : values)
+    if (!std::isfinite(v))
+      throw std::invalid_argument(
+          "PSSE Reader: ExciterDC1Simp override contains a non-finite value.");
+  if (p.Tr <= 0.0 || p.Ta <= 0.0 || p.Tef <= 0.0 || p.Tf <= 0.0)
+    throw std::invalid_argument(
+        "PSSE Reader: ExciterDC1Simp requires Tr/Ta/Tef/Tf > 0 (DPSim uses "
+        "them as divisors).");
+  if (std::abs(p.Ka) <= 1e-12)
+    throw std::invalid_argument(
+        "PSSE Reader: ExciterDC1Simp Ka must be non-zero.");
+  if (p.MinVa > p.MaxVa)
+    throw std::invalid_argument(
+        "PSSE Reader: ExciterDC1Simp MinVa cannot exceed MaxVa.");
+  mExciterOverrides.erase(key);
+  mExciterDC1Overrides.erase(key);
+  mExciterST1SimpOverrides.erase(key);
+  mExciterDC1SimpOverrides[key] = p;
+  reportControllerOverrideSources(
+      bus, machineId,
+      {"SEXS", "SCRX", "EXST1", "ESST1A", "IEEET1", "EXDC1", "ESDC1A"},
+      "ExciterDC1Simp", sourceModel);
+  addReport({"override", bus, machineId, "ExciterDC1Simp", sourceModel,
+             "Override", "", 0, "Native DPsim ExciterDC1Simp parameters"});
+}
+
+void Reader::setExciterST1Simp(int bus, const std::string &machineId,
+                               const ExciterST1SimpOverride &p,
+                               const std::string &sourceModel) {
+  if (sourceModel.empty())
+    throw std::invalid_argument(
+        "PSSE Reader: ExciterST1Simp override must document its source model.");
+  requireGeneratorRecord(bus, machineId);
+  const MachineKey key{bus, normalizeId(machineId)};
+  const double values[] = {p.Tr, p.Ka, p.MaxVa, p.MinVa};
+  for (double v : values)
+    if (!std::isfinite(v))
+      throw std::invalid_argument(
+          "PSSE Reader: ExciterST1Simp override contains a non-finite value.");
+  if (p.Tr <= 0.0)
+    throw std::invalid_argument(
+        "PSSE Reader: ExciterST1Simp requires Tr > 0.");
+  if (std::abs(p.Ka) <= 1e-12)
+    throw std::invalid_argument(
+        "PSSE Reader: ExciterST1Simp Ka must be non-zero.");
+  if (p.MinVa > p.MaxVa)
+    throw std::invalid_argument(
+        "PSSE Reader: ExciterST1Simp MinVa cannot exceed MaxVa.");
+  mExciterOverrides.erase(key);
+  mExciterDC1Overrides.erase(key);
+  mExciterDC1SimpOverrides.erase(key);
+  mExciterST1SimpOverrides[key] = p;
+  reportControllerOverrideSources(
+      bus, machineId,
+      {"SEXS", "SCRX", "EXST1", "ESST1A", "IEEET1", "EXDC1", "ESDC1A"},
+      "ExciterST1Simp", sourceModel);
+  addReport({"override", bus, machineId, "ExciterST1Simp", sourceModel,
+             "Override", "", 0, "Native DPsim ExciterST1Simp parameters"});
 }
 
 void Reader::setPSS1A(int bus, const std::string &machineId,
@@ -838,16 +1235,100 @@ void Reader::setGovernorType1(int bus, const std::string &machineId,
   if (p.Tmin > p.Tmax)
     throw std::invalid_argument(
         "PSSE Reader: governor Tmin cannot exceed Tmax.");
+  mHydroGovernorOverrides.erase(key);
+  mSteamGovernorOverrides.erase(key);
   mGovernorOverrides[key] = p;
-  reportControllerOverrideSources(bus, machineId,
-                                  {"TGOV1", "GAST", "HYGOV", "IEEEG1", "IEEET1",
-                                   "IEEET2", "IEEET3", "IEEET5", "IEEET6",
-                                   "GGOV1", "GGOV1DU", "IEEEG2"},
-                                  "TurbineGovernorType1", sourceModel);
+  reportControllerOverrideSources(
+      bus, machineId,
+      {"TGOV1", "GAST", "HYGOV", "IEEEG1", "IEEEG2", "IEEEG3", "GGOV1",
+       "GGOV1DU"},
+      "TurbineGovernorType1", sourceModel);
   addReport({"override", bus, machineId, "TurbineGovernorType1", sourceModel,
              "Override", "", 0,
              "Explicit study-level governor parameters; DPSim initializes the "
              "governor reference from the machine PF torque"});
+}
+
+void Reader::setHydroTurbineGovernor(int bus, const std::string &machineId,
+                                     const HydroTurbineGovernorOverride &p,
+                                     const std::string &sourceModel) {
+  if (sourceModel.empty())
+    throw std::invalid_argument(
+        "PSSE Reader: hydro governor override must document its source basis.");
+  requireGeneratorRecord(bus, machineId);
+  const MachineKey key{bus, normalizeId(machineId)};
+  const double values[] = {p.R,    p.T1,   p.T2,    p.T3,
+                           p.Pmax, p.Pmin, p.OmRef, p.Tw};
+  for (double v : values)
+    if (!std::isfinite(v))
+      throw std::invalid_argument(
+          "PSSE Reader: hydro governor override contains a non-finite value.");
+  if (p.R <= 0.0 || p.T1 <= 0.0 || p.T2 < 0.0 || p.T3 <= 0.0 || p.Tw <= 0.0 ||
+      p.OmRef <= 0.0)
+    throw std::invalid_argument(
+        "PSSE Reader: HydroTurbineGovernor requires R, T1, T3, Tw, OmRef > 0 "
+        "and T2 >= 0.");
+  if (std::abs(p.T1 - p.T3) <= 1e-12)
+    throw std::invalid_argument(
+        "PSSE Reader: HydroTurbineGovernor requires T1 != T3 (DPsim divides "
+        "by T1 - T3).");
+  if (p.Pmin > p.Pmax)
+    throw std::invalid_argument(
+        "PSSE Reader: HydroTurbineGovernor Pmin cannot exceed Pmax.");
+  mGovernorOverrides.erase(key);
+  mSteamGovernorOverrides.erase(key);
+  mHydroGovernorOverrides[key] = p;
+  reportControllerOverrideSources(
+      bus, machineId,
+      {"TGOV1", "GAST", "HYGOV", "IEEEG1", "IEEEG2", "IEEEG3", "GGOV1",
+       "GGOV1DU"},
+      "HydroTurbineGovernor", sourceModel);
+  addReport({"override", bus, machineId, "HydroTurbineGovernor", sourceModel,
+             "Override", "", 0,
+             "Native DPsim HydroTurbineGovernor + HydroTurbine parameters"});
+}
+
+void Reader::setSteamTurbineGovernor(int bus, const std::string &machineId,
+                                     const SteamTurbineGovernorOverride &p,
+                                     const std::string &sourceModel) {
+  if (sourceModel.empty())
+    throw std::invalid_argument(
+        "PSSE Reader: steam governor override must document its source basis.");
+  requireGeneratorRecord(bus, machineId);
+  const MachineKey key{bus, normalizeId(machineId)};
+  const double values[] = {p.R,     p.T1,    p.T2,    p.T3,    p.dPmax, p.dPmin,
+                           p.Pmax,  p.Pmin,  p.OmRef, p.Kbc,   p.Fhp,   p.Fip,
+                           p.Flp,   p.Tch,   p.Trh,   p.Tco};
+  for (double v : values)
+    if (!std::isfinite(v))
+      throw std::invalid_argument(
+          "PSSE Reader: steam governor override contains a non-finite value.");
+  if (p.R <= 0.0 || p.T1 < 0.0 || p.T2 < 0.0 || p.T3 <= 0.0 || p.OmRef <= 0.0 ||
+      p.Kbc < 0.0 || p.Tch < 0.0 || p.Trh < 0.0 || p.Tco < 0.0)
+    throw std::invalid_argument(
+        "PSSE Reader: SteamTurbineGovernor requires R, T3, OmRef > 0 and "
+        "T1, T2, Kbc, Tch, Trh, Tco >= 0.");
+  if (p.dPmin > p.dPmax)
+    throw std::invalid_argument(
+        "PSSE Reader: SteamTurbineGovernor dPmin cannot exceed dPmax.");
+  if (p.Pmin > p.Pmax)
+    throw std::invalid_argument(
+        "PSSE Reader: SteamTurbineGovernor Pmin cannot exceed Pmax.");
+  const double fracSum = p.Fhp + p.Fip + p.Flp;
+  if (std::abs(fracSum - 1.0) > 1e-9)
+    throw std::invalid_argument(
+        "PSSE Reader: SteamTurbine requires Fhp + Fip + Flp == 1.0.");
+  mGovernorOverrides.erase(key);
+  mHydroGovernorOverrides.erase(key);
+  mSteamGovernorOverrides[key] = p;
+  reportControllerOverrideSources(
+      bus, machineId,
+      {"TGOV1", "GAST", "HYGOV", "IEEEG1", "IEEEG2", "IEEEG3", "GGOV1",
+       "GGOV1DU"},
+      "SteamTurbineGovernor", sourceModel);
+  addReport({"override", bus, machineId, "SteamTurbineGovernor", sourceModel,
+             "Override", "", 0,
+             "Native DPsim SteamTurbineGovernor + SteamTurbine parameters"});
 }
 
 void Reader::setMachineSaturationPolicy(MachineSaturationPolicy policy,
@@ -1040,12 +1521,14 @@ void Reader::setGeneratorModelOverride(int bus, const std::string &machineId,
     throw std::out_of_range("PSSE Reader: no dynamic GEN model for bus " +
                             std::to_string(bus) + ", machine ID '" + machineId +
                             "'.");
-  if (model != GeneratorModelKind::VBR4 && model != GeneratorModelKind::VBR5 &&
-      model != GeneratorModelKind::VBR6a && model != GeneratorModelKind::VBR6b)
+  if (model != GeneratorModelKind::VBR3 && model != GeneratorModelKind::VBR4 &&
+      model != GeneratorModelKind::VBR5 && model != GeneratorModelKind::VBR6a &&
+      model != GeneratorModelKind::VBR6b)
     throw std::invalid_argument(
         "PSSE Reader: invalid DPSim VBR machine model override.");
   mGeneratorModelOverrides[{bus, normalizeId(machineId)}] = model;
-  const char *name = model == GeneratorModelKind::VBR4    ? "VBR4"
+  const char *name = model == GeneratorModelKind::VBR3    ? "VBR3"
+                     : model == GeneratorModelKind::VBR4  ? "VBR4"
                      : model == GeneratorModelKind::VBR5  ? "VBR5"
                      : model == GeneratorModelKind::VBR6a ? "VBR6a"
                                                           : "VBR6b";
@@ -1182,16 +1665,53 @@ Reader::mapSourceControllers(const SourceControllerMapOptions &options) {
       continue;
 
     const auto models = dynamicModelsForGenerator(g.bus, g.id);
-    std::vector<const ResolvedDynamicModelData *> exciters, stabilizers;
+    std::vector<const ResolvedDynamicModelData *> exciters, stabilizers,
+        governors;
     for (const auto &m : models) {
       if (m.model == "SEXS" || m.model == "SCRX" || m.model == "EXST1" ||
-          m.model == "ESST1A")
+          m.model == "ESST1A" || m.model == "IEEET1" || m.model == "EXDC1" ||
+          m.model == "ESDC1A")
         exciters.push_back(&m);
       else if (m.model == "IEEEST")
         stabilizers.push_back(&m);
+      else if (m.model == "IEEEG1" || m.model == "IEEEG2")
+        governors.push_back(&m);
     }
 
-    bool hasExciter = mExciterOverrides.count(key) != 0;
+    const auto computeExponentialSaturation =
+        [](double e1, double se1, double e2, double se2, double &aef,
+           double &bef, std::string &error) -> bool {
+      if (!std::isfinite(e1) || !std::isfinite(se1) || !std::isfinite(e2) ||
+          !std::isfinite(se2) || se1 < 0.0 || se2 < 0.0) {
+        error = "saturation points (E1, SE1, E2, SE2) must be finite with "
+                "non-negative SE values";
+        return false;
+      }
+      if (std::abs(se1) <= 1e-12 && std::abs(se2) <= 1e-12) {
+        aef = 0.0;
+        bef = 0.0;
+        return true;
+      }
+      if (se1 <= 0.0 || se2 <= 0.0 || e1 <= 0.0 || e2 <= 0.0 ||
+          std::abs(e2 - e1) <= 1e-12) {
+        error = "exponential exciter saturation Se(E)=Aef*exp(Bef*E) requires "
+                "positive E1, E2 (E1 != E2) and strictly positive SE1, SE2 "
+                "(or SE1 == SE2 == 0 for linear excitation)";
+        return false;
+      }
+      bef = std::log(se2 / se1) / (e2 - e1);
+      aef = se1 * std::exp(-bef * e1);
+      if (!std::isfinite(aef) || !std::isfinite(bef)) {
+        error = "computed exponential saturation coefficients are non-finite";
+        return false;
+      }
+      return true;
+    };
+
+    bool hasExciter = mExciterOverrides.count(key) != 0 ||
+                      mExciterDC1Overrides.count(key) != 0 ||
+                      mExciterDC1SimpOverrides.count(key) != 0 ||
+                      mExciterST1SimpOverrides.count(key) != 0;
     if (options.useExciter && !hasExciter && exciters.size() > 1) {
       for (const auto *m : exciters)
         skip(g, m->model,
@@ -1200,6 +1720,110 @@ Reader::mapSourceControllers(const SourceControllerMapOptions &options) {
     } else if (options.useExciter && !hasExciter && exciters.size() == 1) {
       const auto &m = *exciters.front();
       const auto &p = m.parameters;
+      if (m.model == "IEEET1") {
+        // PSS/E v33 IEEET1: TR, KA, TA, VRMAX, VRMIN, KE, TE, KF, TF,
+        // SWITCH, E1, SE1, E2, SE2 (14 params, no Tb/Tc lead-lag).
+        if (sizeOk(g, m, 14)) {
+          if (!closeToZero(p[9])) {
+            skip(g, m.model,
+                 "non-zero SWITCH parameter is not supported by ExciterDC1Simp");
+          } else {
+            double aef = 0.0, bef = 0.0;
+            std::string satErr;
+            if (!computeExponentialSaturation(p[10], p[11], p[12], p[13], aef,
+                                              bef, satErr)) {
+              skip(g, m.model, satErr);
+            } else {
+              ExciterDC1SimpOverride o;
+              o.Tr = p[0];
+              o.Ka = p[1];
+              o.Ta = p[2];
+              o.MaxVa = p[3];
+              o.MinVa = p[4];
+              o.Kef = p[5];
+              o.Tef = p[6];
+              o.Kf = p[7];
+              o.Tf = p[8];
+              o.Aef = aef;
+              o.Bef = bef;
+              try {
+                setExciterDC1Simp(
+                    g.bus, g.id, o,
+                    "IEEET1-to-ExciterDC1Simp (exact IEEE Type 1 DC exciter "
+                    "mapping with exponential saturation)");
+                ++summary.exciters;
+                hasExciter = true;
+              } catch (const std::exception &e) {
+                skip(g, m.model, e.what());
+              }
+            }
+          }
+        }
+      } else if (m.model == "EXDC1" || m.model == "ESDC1A") {
+        // PSS/E v33 EXDC1/ESDC1A: TR, KA, TA, TB, TC, VRMAX, VRMIN, KE, TE,
+        // KF, TF1, SWITCH, E1, SE1, E2, SE2 (16 params).
+        if (sizeOk(g, m, 16)) {
+          if (!closeToZero(p[11])) {
+            skip(g, m.model,
+                 "non-zero SWITCH parameter is not supported by ExciterDC1");
+          } else {
+            double aef = 0.0, bef = 0.0;
+            std::string satErr;
+            if (!computeExponentialSaturation(p[12], p[13], p[14], p[15], aef,
+                                              bef, satErr)) {
+              skip(g, m.model, satErr);
+            } else if (closeToZero(p[3]) && closeToZero(p[4])) {
+              ExciterDC1SimpOverride o;
+              o.Tr = p[0];
+              o.Ka = p[1];
+              o.Ta = p[2];
+              o.MaxVa = p[5];
+              o.MinVa = p[6];
+              o.Kef = p[7];
+              o.Tef = p[8];
+              o.Kf = p[9];
+              o.Tf = p[10];
+              o.Aef = aef;
+              o.Bef = bef;
+              try {
+                setExciterDC1Simp(
+                    g.bus, g.id, o,
+                    m.model + "-to-ExciterDC1Simp (Tb=Tc=0 exact DC1 mapping "
+                              "with exponential saturation)");
+                ++summary.exciters;
+                hasExciter = true;
+              } catch (const std::exception &e) {
+                skip(g, m.model, e.what());
+              }
+            } else {
+              ExciterDC1Override o;
+              o.Tr = p[0];
+              o.Ka = p[1];
+              o.Ta = p[2];
+              o.Tb = p[3];
+              o.Tc = p[4];
+              o.MaxVa = p[5];
+              o.MinVa = p[6];
+              o.Kef = p[7];
+              o.Tef = p[8];
+              o.Kf = p[9];
+              o.Tf = p[10];
+              o.Aef = aef;
+              o.Bef = bef;
+              try {
+                setExciterDC1(
+                    g.bus, g.id, o,
+                    m.model + "-to-ExciterDC1 (exact IEEE DC1 exciter mapping "
+                              "with exponential saturation)");
+                ++summary.exciters;
+                hasExciter = true;
+              } catch (const std::exception &e) {
+                skip(g, m.model, e.what());
+              }
+            }
+          }
+        }
+      } else {
       ExciterStaticOverride o;
       bool ok = false;
 
@@ -1322,9 +1946,94 @@ Reader::mapSourceControllers(const SourceControllerMapOptions &options) {
           skip(g, m.model, e.what());
         }
       }
+      }
     } else if (options.useExciter && !hasExciter && exciters.empty()) {
       // A PSS may still be considered below; it will be reported as requiring
       // an excitation system.
+    }
+
+    const bool hasGovernor = mGovernorOverrides.count(key) != 0 ||
+                             mHydroGovernorOverrides.count(key) != 0 ||
+                             mSteamGovernorOverrides.count(key) != 0;
+    if (options.useGovernor && !hasGovernor && governors.size() > 1) {
+      for (const auto *m : governors)
+        skip(g, m->model,
+             "multiple in-service governor models are attached to this "
+             "machine; select one explicitly");
+    } else if (options.useGovernor && !hasGovernor && governors.size() == 1) {
+      const auto &m = *governors.front();
+      const auto &p = m.parameters;
+      if (m.model == "IEEEG2") {
+        // PSS/E v33 IEEEG2: K, T1, T2, T3, PMAX, PMIN, T4 (Tw).
+        if (sizeOk(g, m, 7)) {
+          if (!std::isfinite(p[0]) || p[0] <= 0.0) {
+            skip(g, m.model, "IEEEG2 gain K must be positive (R = 1/K)");
+          } else {
+            HydroTurbineGovernorOverride o;
+            o.R = 1.0 / p[0];
+            o.T1 = p[1];
+            o.T2 = p[2];
+            o.T3 = p[3];
+            o.Pmax = p[4];
+            o.Pmin = p[5];
+            o.OmRef = 1.0;
+            o.Tw = p[6];
+            try {
+              setHydroTurbineGovernor(
+                  g.bus, g.id, o,
+                  "IEEEG2-to-HydroTurbineGovernor+HydroTurbine (exact linear "
+                  "hydro governor/turbine transfer function)");
+              ++summary.governors;
+            } catch (const std::exception &e) {
+              skip(g, m.model, e.what());
+            }
+          }
+        }
+      } else if (m.model == "IEEEG1") {
+        // PSS/E v33 IEEEG1 (22 params): JBUS, M, K, T1, T2, T3, Uo, Uc,
+        // Pmax, Pmin, T4, K1, K2, T5, K3, K4, T6, K5, K6, T7, K7, K8.
+        if (sizeOk(g, m, 22)) {
+          const bool crossCompound =
+              !closeToZero(p[0]) || !closeToZero(p[1]) || !closeToZero(p[12]) ||
+              !closeToZero(p[15]) || !closeToZero(p[18]) ||
+              !closeToZero(p[20]) || !closeToZero(p[21]);
+          if (crossCompound) {
+            skip(g, m.model,
+                 "only single-shaft tandem-compound IEEEG1 (JBUS=0, M=0, "
+                 "K2=K4=K6=K7=K8=0) maps exactly to SteamTurbineGovernor + "
+                 "SteamTurbine");
+          } else if (!std::isfinite(p[2]) || p[2] <= 0.0) {
+            skip(g, m.model, "IEEEG1 gain K must be positive (R = 1/K)");
+          } else {
+            SteamTurbineGovernorOverride o;
+            o.R = 1.0 / p[2];
+            o.T1 = p[3];
+            o.T2 = p[4];
+            o.T3 = p[5];
+            o.dPmax = p[6];
+            o.dPmin = p[7];
+            o.Pmax = p[8];
+            o.Pmin = p[9];
+            o.OmRef = 1.0;
+            o.Kbc = 0.0;
+            o.Tch = p[10];
+            o.Fhp = p[11];
+            o.Trh = p[13];
+            o.Fip = p[14];
+            o.Tco = p[16];
+            o.Flp = p[17];
+            try {
+              setSteamTurbineGovernor(
+                  g.bus, g.id, o,
+                  "IEEEG1-to-SteamTurbineGovernor+SteamTurbine (exact "
+                  "single-shaft tandem-compound steam turbine/governor)");
+              ++summary.governors;
+            } catch (const std::exception &e) {
+              skip(g, m.model, e.what());
+            }
+          }
+        }
+      }
     }
 
     if (!options.usePSS || stabilizers.empty())

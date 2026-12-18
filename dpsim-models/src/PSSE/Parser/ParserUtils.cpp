@@ -37,6 +37,7 @@ std::string upper(std::string s) {
 
 std::vector<std::string> splitCsv(const std::string &line) {
   std::vector<std::string> fields;
+  fields.reserve(20);
   std::string field;
   bool quoted = false;
   for (std::size_t i = 0; i < line.size(); ++i) {
@@ -102,6 +103,7 @@ int integer(const std::string &s, const std::string &context) {
 
 std::vector<std::string> tokenizeRecord(const std::string &record) {
   std::vector<std::string> out;
+  out.reserve(24);
   std::string token;
   bool quoted = false;
   for (std::size_t i = 0; i < record.size(); ++i) {
@@ -158,6 +160,8 @@ std::string sectionAfterBegin(const std::string &line) {
 std::vector<double> numericTail(const std::vector<std::string> &tokens,
                                 std::size_t begin, const std::string &context) {
   std::vector<double> values;
+  if (tokens.size() > begin)
+    values.reserve(tokens.size() - begin);
   for (std::size_t i = begin; i < tokens.size(); ++i) {
     const auto eq = tokens[i].find('=');
     const std::string value =

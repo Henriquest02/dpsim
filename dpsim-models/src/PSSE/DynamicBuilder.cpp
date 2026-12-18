@@ -35,10 +35,12 @@ struct SPDomain {
   using Var = Complex;
   static constexpr Domain id = Domain::SP;
   static constexpr const char *tag = "SP";
+  using VBR3 = SP::Ph1::SynchronGenerator3OrderVBR;
   using VBR4 = SP::Ph1::SynchronGenerator4OrderVBR;
   using VBR5 = SP::Ph1::SynchronGenerator5OrderVBR;
   using VBR6a = SP::Ph1::SynchronGenerator6aOrderVBR;
   using VBR6b = SP::Ph1::SynchronGenerator6bOrderVBR;
+  using TrStab = SP::Ph1::SynchronGeneratorTrStab;
   using Line = SP::Ph1::PiLine;
   using Trafo = SP::Ph1::Transformer;
   using Load = SP::Ph1::Load;
@@ -51,10 +53,12 @@ struct DPDomain {
   using Var = Complex;
   static constexpr Domain id = Domain::DP;
   static constexpr const char *tag = "DP";
+  using VBR3 = DP::Ph1::SynchronGenerator3OrderVBR;
   using VBR4 = DP::Ph1::SynchronGenerator4OrderVBR;
   using VBR5 = DP::Ph1::SynchronGenerator5OrderVBR;
   using VBR6a = DP::Ph1::SynchronGenerator6aOrderVBR;
   using VBR6b = DP::Ph1::SynchronGenerator6bOrderVBR;
+  using TrStab = DP::Ph1::SynchronGeneratorTrStab;
   using Line = DP::Ph1::PiLine;
   using Trafo = DP::Ph1::Transformer;
   using Load = DP::Ph1::RXLoad;
@@ -67,10 +71,12 @@ struct EMTDomain {
   using Var = Real;
   static constexpr Domain id = Domain::EMT;
   static constexpr const char *tag = "EMT";
+  using VBR3 = EMT::Ph3::SynchronGenerator3OrderVBR;
   using VBR4 = EMT::Ph3::SynchronGenerator4OrderVBR;
   using VBR5 = EMT::Ph3::SynchronGenerator5OrderVBR;
   using VBR6a = EMT::Ph3::SynchronGenerator6aOrderVBR;
   using VBR6b = EMT::Ph3::SynchronGenerator6bOrderVBR;
+  using TrStab = EMT::Ph3::SynchronGeneratorTrStab;
   using Line = EMT::Ph3::PiLine;
   using Trafo = EMT::Ph3::Transformer;
   using Load = EMT::Ph3::RXLoad;
@@ -126,13 +132,15 @@ void validateMachineData(const MachineData &m, GeneratorModelKind kind,
     bad("X'd and T'd0 must be positive");
   if (m.Xdt > m.Xd + tol)
     bad("X'd exceeds Xd");
-  // Every supported order (4, 5, 6a, 6b) has a q-axis transient circuit.
-  if (!(m.Xqt > 0.0) || !(m.Tq0t > 0.0))
-    bad("X'q and T'q0 must be positive (register a missing T'q0 with "
-        "setMachineParameter(bus, id, \"Tq0_t\", value, reason))");
-  if (m.Xqt > m.Xq + tol)
-    bad("X'q exceeds Xq");
-  if (kind != GeneratorModelKind::VBR4) {
+  // Orders 4, 5, 6a, 6b have a q-axis transient circuit; VBR3 does not.
+  if (kind != GeneratorModelKind::VBR3) {
+    if (!(m.Xqt > 0.0) || !(m.Tq0t > 0.0))
+      bad("X'q and T'q0 must be positive (register a missing T'q0 with "
+          "setMachineParameter(bus, id, \"Tq0_t\", value, reason))");
+    if (m.Xqt > m.Xq + tol)
+      bad("X'q exceeds Xq");
+  }
+  if (kind != GeneratorModelKind::VBR3 && kind != GeneratorModelKind::VBR4) {
     if (!(m.Xds > 0.0) || !(m.Xqs > 0.0) || !(m.Td0s > 0.0) || !(m.Tq0s > 0.0))
       bad("sub-transient parameters X''d, X''q, T''d0 and T''q0 must be "
           "positive for the selected 5th/6th order model");
@@ -281,6 +289,9 @@ Reader::buildDynamic(const CPS::SystemTopology &pf) const {
       std::pair<std::shared_ptr<Base::ReducedOrderSynchronGenerator<Var>>,
                 const GeneratorData *>>
       machines;
+  std::vector<
+      std::pair<std::shared_ptr<typename D::TrStab>, const GeneratorData *>>
+      classicMachines;
   std::vector<std::pair<std::shared_ptr<typename D::Source>, int>> injections;
 
   // Ideal voltage source (infinite bus / explicit machine replacement). Match
@@ -343,9 +354,14 @@ Reader::buildDynamic(const CPS::SystemTopology &pf) const {
     // ---- dynamic machine ----
     const auto models = dynamicModelsForGenerator(g.bus, g.id);
     const std::pair<int, std::string> key{g.bus, normalizeId(g.id)};
-    const bool hasMappedExciter = mExciterOverrides.count(key) != 0;
+    const bool hasMappedExciter = mExciterOverrides.count(key) != 0 ||
+                                  mExciterDC1Overrides.count(key) != 0 ||
+                                  mExciterDC1SimpOverrides.count(key) != 0 ||
+                                  mExciterST1SimpOverrides.count(key) != 0;
     const bool hasMappedPSS = mPSSOverrides.count(key) != 0;
-    const bool hasMappedGovernor = mGovernorOverrides.count(key) != 0;
+    const bool hasMappedGovernor = mGovernorOverrides.count(key) != 0 ||
+                                   mHydroGovernorOverrides.count(key) != 0 ||
+                                   mSteamGovernorOverrides.count(key) != 0;
     const ResolvedDynamicModelData *machineModel = nullptr;
     for (const auto &m : models) {
       if (kMachineModels.count(m.model)) {
@@ -354,16 +370,18 @@ Reader::buildDynamic(const CPS::SystemTopology &pf) const {
         machineModel = &m;
         continue;
       }
-      const bool sourceExciter = m.model == "SEXS" || m.model == "SCRX" ||
-                                 m.model == "EXST1" || m.model == "ESST1A";
+      const bool sourceExciter =
+          m.model == "SEXS" || m.model == "SCRX" || m.model == "EXST1" ||
+          m.model == "ESST1A" || m.model == "EXDC1" || m.model == "ESDC1A" ||
+          m.model == "IEEET1" || m.model == "IEEET2" || m.model == "IEEET3" ||
+          m.model == "IEEET5" || m.model == "IEEET6";
       const bool sourcePSS = m.model == "IEEEST" || m.model == "PSS1A" ||
                              m.model == "PSS2A" || m.model == "PSS2B" ||
                              m.model == "PSS4B";
       const bool sourceGovernor =
           m.model == "TGOV1" || m.model == "GAST" || m.model == "HYGOV" ||
-          m.model == "IEEEG1" || m.model == "IEEET1" || m.model == "IEEET2" ||
-          m.model == "IEEET3" || m.model == "IEEET5" || m.model == "IEEET6" ||
-          m.model == "GGOV1" || m.model == "GGOV1DU" || m.model == "IEEEG2";
+          m.model == "IEEEG1" || m.model == "IEEEG2" || m.model == "IEEEG3" ||
+          m.model == "GGOV1" || m.model == "GGOV1DU";
       // Explicit study-level replacements consume the corresponding source
       // controller record. The original source model is retained in the
       // Reader report with provenance; no controller is silently discarded.
@@ -387,29 +405,112 @@ Reader::buildDynamic(const CPS::SystemTopology &pf) const {
            "NetworkInjection replacement is available only for a type-3 "
            "slack bus. Ignore removes this generator from the PF and dynamic "
            "representations and may change the power-flow solution.");
+
+    const auto resolveMachineBaseMVA = [&]() -> double {
+      double machineBaseMVA = machineModel->modelBaseMVA;
+      if (!(machineBaseMVA > 0.0)) {
+        const auto dydIt = mDydByMachine.find(key);
+        if (dydIt != mDydByMachine.end()) {
+          const std::string modelName = normalizeId(machineModel->model);
+          bool explicitlyOutOfService = false;
+          for (const auto idx : dydIt->second) {
+            const auto &dyd = mDydModels[idx];
+            if (normalizeId(dyd.model) == modelName && !dyd.inService) {
+              explicitlyOutOfService = true;
+              break;
+            }
+          }
+          if (!explicitlyOutOfService) {
+            const DydModelData *matchingDyd = nullptr;
+            for (const auto idx : dydIt->second) {
+              const auto &dyd = mDydModels[idx];
+              if (!dyd.inService || normalizeId(dyd.model) != modelName)
+                continue;
+              if (matchingDyd)
+                fail("multiple active DYD metadata records for " +
+                     label(g.bus, g.id) + " model " + modelName +
+                     "; resolve the duplicate before selecting a machine MVA "
+                     "base");
+              matchingDyd = &dyd;
+            }
+            if (matchingDyd && matchingDyd->modelBaseMVA > 0.0)
+              machineBaseMVA = matchingDyd->modelBaseMVA;
+          }
+        }
+      }
+      if (!(machineBaseMVA > 0.0))
+        machineBaseMVA = g.mbaseMVA;
+      if (!std::isfinite(machineBaseMVA) || machineBaseMVA <= 0.0)
+        fail(label(g.bus, g.id) + " (" + machineModel->model +
+             "): machine MVA base is missing or invalid in both the resolved "
+             "DYD model and RAW generator record");
+      return machineBaseMVA;
+    };
+
     if (machineModel->model == "GENCLS") {
-      const auto busIndex = mBusIndex.find(g.bus);
-      const int busType =
-          busIndex == mBusIndex.end() ? 0 : mBuses.at(busIndex->second).type;
-      if (busType == 3)
+      const auto &p = machineModel->parameters;
+      if (p.empty())
+        fail("GENCLS of " + label(g.bus, g.id) + " has too few parameters");
+      double H = p[0];
+      double damping = p.size() >= 2 ? p[1] : 0.0;
+      double xdt = g.zxPu;
+      double tmp = 0.0;
+      if (machineParameterOverride(g.bus, g.id, "H", tmp))
+        H = tmp;
+      if (machineParameterOverride(g.bus, g.id, "D", tmp))
+        damping = tmp;
+      if (machineParameterOverride(g.bus, g.id, "Xd_t", tmp))
+        xdt = tmp;
+      if (!std::isfinite(H) || H < 0.0)
+        fail(label(g.bus, g.id) + " (GENCLS): H must be finite and non-negative");
+      if (H == 0.0) {
+        const auto busIndex = mBusIndex.find(g.bus);
+        const int busType =
+            busIndex == mBusIndex.end() ? 0 : mBuses.at(busIndex->second).type;
+        if (busType == 3)
+          fail(label(g.bus, g.id) +
+               " has a GENCLS model with H=0. H=0 is not mapped to a rotor "
+               "model; for a type-3 slack bus, explicitly select "
+               "setGeneratorRepresentation(NetworkInjection) (ideal "
+               "infinite-bus replacement) or Ignore. Ignore removes this "
+               "generator from the PF and dynamic representations.");
         fail(label(g.bus, g.id) +
-             " has a GENCLS model. GENCLS is not mapped to a rotor model; "
-             "for a type-3 slack bus, explicitly select "
-             "setGeneratorRepresentation(NetworkInjection) (ideal infinite-bus "
-             "replacement, not a GENCLS rotor model) or Ignore. Ignore removes "
-             "this generator from the PF and dynamic representations.");
-      fail(label(g.bus, g.id) + " has a GENCLS model at a non-slack bus (IDE=" +
-           std::to_string(busType) +
-           "). This Reader does not implement a "
-           "GENCLS rotor model, and NetworkInjection is restricted to the "
-           "type-3 slack bus. Selecting Ignore removes this generator from "
-           "the PF and dynamic representations and therefore changes the "
-           "network model; use it only when that removal is an explicit study "
-           "choice. If this is the only generator at a PV bus, the PF builder "
-           "will reject the case because no PV voltage source remains. "
-           "Otherwise supply a validated supported detailed GEN* model or "
-           "extend the Reader with a PV-capable validated mapping. "
-           "Do not select NetworkInjection for this PV/PQ bus.");
+             " has a GENCLS model with H=0 at a non-slack bus (IDE=" +
+             std::to_string(busType) +
+             "). H=0 cannot be mapped to SynchronGeneratorTrStab, and "
+             "NetworkInjection is restricted to the type-3 slack bus.");
+      }
+      if (!std::isfinite(damping) || damping < 0.0)
+        fail(label(g.bus, g.id) + " (GENCLS): D must be finite and non-negative");
+      if (!std::isfinite(xdt) || xdt <= 0.0)
+        fail(label(g.bus, g.id) +
+             " (GENCLS): positive transient reactance X'd (RAW ZX or explicit "
+             "Xd_t override) is required for SynchronGeneratorTrStab");
+      if (!std::isfinite(g.zrPu) || std::abs(g.zrPu) > 1e-12)
+        fail(label(g.bus, g.id) +
+             " (GENCLS): non-zero RAW stator resistance ZR=" +
+             std::to_string(g.zrPu) +
+             " is rejected because DPSim SP/DP SynchronGeneratorTrStab omit "
+             "stator resistance in their MNA circuit (would diverge from EMT)");
+      if (hasMappedExciter || hasMappedGovernor || hasMappedPSS)
+        fail(label(g.bus, g.id) +
+             " (GENCLS): classical SynchronGeneratorTrStab has constant |E'| "
+             "and constant Pm and does not accept exciters, governors or PSS");
+      if (hasGeneratorModelOverride(g.bus, g.id))
+        fail(label(g.bus, g.id) +
+             " (GENCLS): VBR model overrides do not apply to classical GENCLS");
+      const double S = resolveMachineBaseMVA() * 1e6;
+      const std::string name = generatorName(g.bus, g.id);
+      auto classic =
+          std::make_shared<typename D::TrStab>(name, Logger::Level::off);
+      classic->setStandardParametersPU(S, baseV, mFrequencyHz, xdt, H, 0.0,
+                                       damping);
+      if constexpr (!emt)
+        classic->setModelFlags(false); // match EMT swing equation exactly
+      classic->connect({nodeOf(g.bus)});
+      comps.push_back(classic);
+      classicMachines.push_back({classic, &g});
+      continue;
     }
 
     MachineData md;
@@ -419,6 +520,10 @@ Reader::buildDynamic(const CPS::SystemTopology &pf) const {
     if (p.size() < (md.salient ? 10u : 12u))
       fail(machineModel->model + " of " + label(g.bus, g.id) +
            " has too few parameters");
+    GeneratorModelKind kind =
+        md.salient ? GeneratorModelKind::VBR5 : GeneratorModelKind::VBR6b;
+    if (hasGeneratorModelOverride(g.bus, g.id))
+      kind = generatorModelOverride(g.bus, g.id);
     if (md.salient) { // T'do T''do T''qo H D Xd Xq X'd X''d Xl S1 S12
       md.Td0t = p[0];
       md.Td0s = p[1];
@@ -435,25 +540,26 @@ Reader::buildDynamic(const CPS::SystemTopology &pf) const {
       if (p.size() > 11)
         md.S12 = p[11];
       // PSS/E GENSAE/GENSAL do not carry an independent q-axis transient
-      // reactance/time constant, while the selected DPSim VBR5 API requires
-      // both. Do not silently synthesize these values: the study must record
-      // its explicit model reduction (commonly X'q := Xq and T'q0 := T''q0).
-      double xqtOverride = 0.0;
-      double tq0tOverride = 0.0;
-      if (!machineParameterOverride(g.bus, g.id, "Xq_t", xqtOverride))
-        fail(label(g.bus, g.id) + " (" + machineModel->model +
-             "): DPSim VBR5 requires Xq_t, which is not independently "
-             "provided by the PSS/E source model. Register an explicit "
-             "setMachineParameter(..., \"Xq_t\", value, reason) study "
-             "assumption.");
-      if (!machineParameterOverride(g.bus, g.id, "Tq0_t", tq0tOverride))
-        fail(label(g.bus, g.id) + " (" + machineModel->model +
-             "): DPSim VBR5 requires Tq0_t, which is not provided by the "
-             "PSS/E source model. Register an explicit "
-             "setMachineParameter(..., \"Tq0_t\", value, reason) study "
-             "assumption.");
-      md.Xqt = xqtOverride;
-      md.Tq0t = tq0tOverride;
+      // reactance/time constant. VBR3 needs neither; VBR4/5/6 require both as
+      // explicit study assumptions (never silently synthesized).
+      if (kind != GeneratorModelKind::VBR3) {
+        double xqtOverride = 0.0;
+        double tq0tOverride = 0.0;
+        if (!machineParameterOverride(g.bus, g.id, "Xq_t", xqtOverride))
+          fail(label(g.bus, g.id) + " (" + machineModel->model +
+               "): DPSim VBR4/5/6 requires Xq_t, which is not independently "
+               "provided by the PSS/E source model. Register an explicit "
+               "setMachineParameter(..., \"Xq_t\", value, reason) or select "
+               "VBR3.");
+        if (!machineParameterOverride(g.bus, g.id, "Tq0_t", tq0tOverride))
+          fail(label(g.bus, g.id) + " (" + machineModel->model +
+               "): DPSim VBR4/5/6 requires Tq0_t, which is not provided by the "
+               "PSS/E source model. Register an explicit "
+               "setMachineParameter(..., \"Tq0_t\", value, reason) or select "
+               "VBR3.");
+        md.Xqt = xqtOverride;
+        md.Tq0t = tq0tOverride;
+      }
     } else { // T'do T''do T'qo T''qo H D Xd Xq X'd X'q X''d Xl S1 S12
       md.Td0t = p[0];
       md.Td0s = p[1];
@@ -498,10 +604,6 @@ Reader::buildDynamic(const CPS::SystemTopology &pf) const {
     overridden("Xq_s", md.Xqs);
     overridden("Xl", md.Xl);
 
-    GeneratorModelKind kind =
-        md.salient ? GeneratorModelKind::VBR5 : GeneratorModelKind::VBR6b;
-    if (hasGeneratorModelOverride(g.bus, g.id))
-      kind = generatorModelOverride(g.bus, g.id);
     validateMachineData(md, kind, label(g.bus, g.id), machineModel->model);
     if ((md.S1 != 0.0 || md.S12 != 0.0) &&
         mMachineSaturationPolicy == MachineSaturationPolicy::RejectNonZero)
@@ -514,56 +616,21 @@ Reader::buildDynamic(const CPS::SystemTopology &pf) const {
     // A PSS acts on the excitation reference: refuse it without an exciter
     // before anything is built (DPsim would throw from addPSS otherwise).
     const auto exc = mExciterOverrides.find(key);
+    const auto excDc1 = mExciterDC1Overrides.find(key);
+    const auto excDc1Simp = mExciterDC1SimpOverrides.find(key);
+    const auto excSt1Simp = mExciterST1SimpOverrides.find(key);
     const auto pss = mPSSOverrides.find(key);
-    if (pss != mPSSOverrides.end() && exc == mExciterOverrides.end())
+    if (pss != mPSSOverrides.end() && !hasMappedExciter)
       fail("a PSS1A override is registered for " + label(g.bus, g.id) +
-           " but the machine has no exciter; register setExciterStatic() "
-           "(or mapSourceControllers with useExciter=true) or remove the PSS");
+           " but the machine has no exciter; register a native exciter "
+           "(setExciterStatic/DC1/DC1Simp/ST1Simp or mapSourceControllers) "
+           "or remove the PSS");
 
     const double L0 = resolveL0Pu(g.bus, g.id, md.Xl, D::tag);
     if (!(L0 >= 0.0) || !std::isfinite(L0))
       fail("zero-sequence inductance of " + label(g.bus, g.id) +
            " must be finite and non-negative");
-    double machineBaseMVA = machineModel->modelBaseMVA;
-    if (!(machineBaseMVA > 0.0)) {
-      // A DYR record may win parameter resolution while a matching DYD record
-      // carries the machine MVA base (mva=...). Use the pre-built mDydByMachine
-      // index (O(1) lookup) and apply the same explicit out-of-service masking
-      // used by dynamicModelsForGenerator(); never revive an inactive DYD copy.
-      const auto dydIt = mDydByMachine.find(key);
-      if (dydIt != mDydByMachine.end()) {
-        const std::string modelName = normalizeId(machineModel->model);
-        bool explicitlyOutOfService = false;
-        for (const auto idx : dydIt->second) {
-          const auto &dyd = mDydModels[idx];
-          if (normalizeId(dyd.model) == modelName && !dyd.inService) {
-            explicitlyOutOfService = true;
-            break;
-          }
-        }
-        if (!explicitlyOutOfService) {
-          const DydModelData *matchingDyd = nullptr;
-          for (const auto idx : dydIt->second) {
-            const auto &dyd = mDydModels[idx];
-            if (!dyd.inService || normalizeId(dyd.model) != modelName)
-              continue;
-            if (matchingDyd)
-              fail("multiple active DYD metadata records for " +
-                   label(g.bus, g.id) + " model " + modelName +
-                   "; resolve the duplicate before selecting a machine MVA base");
-            matchingDyd = &dyd;
-          }
-          if (matchingDyd && matchingDyd->modelBaseMVA > 0.0)
-            machineBaseMVA = matchingDyd->modelBaseMVA;
-        }
-      }
-    }
-    if (!(machineBaseMVA > 0.0))
-      machineBaseMVA = g.mbaseMVA;
-    if (!std::isfinite(machineBaseMVA) || machineBaseMVA <= 0.0)
-      fail(label(g.bus, g.id) + " (" + machineModel->model +
-           "): machine MVA base is missing or invalid in both the resolved "
-           "DYD model and RAW generator record");
+    const double machineBaseMVA = resolveMachineBaseMVA();
     // ZR/ZX are retained from RAW for audit. The reduced-order DPSim VBR
     // classes selected here are parameterized from the DYR/DYD synchronous
     // machine record; ZSORCE is not added as a separate network branch.
@@ -572,6 +639,12 @@ Reader::buildDynamic(const CPS::SystemTopology &pf) const {
     const std::string name = generatorName(g.bus, g.id);
     std::shared_ptr<Base::ReducedOrderSynchronGenerator<Var>> machine;
     switch (kind) {
+    case GeneratorModelKind::VBR3:
+      machine = std::make_shared<typename D::VBR3>(name, Logger::Level::off);
+      machine->setOperationalParametersPerUnit(S, baseV, mFrequencyHz, md.H,
+                                               md.Xd, md.Xq, L0, md.Xdt,
+                                               md.Td0t);
+      break;
     case GeneratorModelKind::VBR4:
       machine = std::make_shared<typename D::VBR4>(name, Logger::Level::off);
       machine->setOperationalParametersPerUnit(S, baseV, mFrequencyHz, md.H,
@@ -588,7 +661,7 @@ Reader::buildDynamic(const CPS::SystemTopology &pf) const {
       machine = std::make_shared<typename D::VBR6b>(name, Logger::Level::off);
       break;
     }
-    if (kind != GeneratorModelKind::VBR4)
+    if (kind != GeneratorModelKind::VBR3 && kind != GeneratorModelKind::VBR4)
       machine->setOperationalParametersPerUnit(
           S, baseV, mFrequencyHz, md.H, md.Xd, md.Xq, L0, md.Xdt, md.Xqt,
           md.Td0t, md.Tq0t, md.Xds, md.Xqs, md.Td0s, md.Tq0s, 0.0);
@@ -624,6 +697,52 @@ Reader::buildDynamic(const CPS::SystemTopology &pf) const {
           name + "_EXC", Logger::Level::off);
       exciter->setParameters(params);
       machine->addExciter(exciter);
+    } else if (excDc1 != mExciterDC1Overrides.end()) {
+      auto params = std::make_shared<Signal::ExciterDC1Parameters>();
+      params->Tr = excDc1->second.Tr;
+      params->Ta = excDc1->second.Ta;
+      params->Tb = excDc1->second.Tb;
+      params->Tc = excDc1->second.Tc;
+      params->Tef = excDc1->second.Tef;
+      params->Tf = excDc1->second.Tf;
+      params->Ka = excDc1->second.Ka;
+      params->Kef = excDc1->second.Kef;
+      params->Kf = excDc1->second.Kf;
+      params->Aef = excDc1->second.Aef;
+      params->Bef = excDc1->second.Bef;
+      params->MaxVa = excDc1->second.MaxVa;
+      params->MinVa = excDc1->second.MinVa;
+      auto exciter = std::make_shared<Signal::ExciterDC1>(name + "_EXC",
+                                                          Logger::Level::off);
+      exciter->setParameters(params);
+      machine->addExciter(exciter);
+    } else if (excDc1Simp != mExciterDC1SimpOverrides.end()) {
+      auto params = std::make_shared<Signal::ExciterDC1SimpParameters>();
+      params->Tr = excDc1Simp->second.Tr;
+      params->Ta = excDc1Simp->second.Ta;
+      params->Tef = excDc1Simp->second.Tef;
+      params->Tf = excDc1Simp->second.Tf;
+      params->Ka = excDc1Simp->second.Ka;
+      params->Kef = excDc1Simp->second.Kef;
+      params->Kf = excDc1Simp->second.Kf;
+      params->Aef = excDc1Simp->second.Aef;
+      params->Bef = excDc1Simp->second.Bef;
+      params->MaxVa = excDc1Simp->second.MaxVa;
+      params->MinVa = excDc1Simp->second.MinVa;
+      auto exciter = std::make_shared<Signal::ExciterDC1Simp>(
+          name + "_EXC", Logger::Level::off);
+      exciter->setParameters(params);
+      machine->addExciter(exciter);
+    } else if (excSt1Simp != mExciterST1SimpOverrides.end()) {
+      auto params = std::make_shared<Signal::ExciterST1Parameters>();
+      params->Tr = excSt1Simp->second.Tr;
+      params->Ka = excSt1Simp->second.Ka;
+      params->MaxVa = excSt1Simp->second.MaxVa;
+      params->MinVa = excSt1Simp->second.MinVa;
+      auto exciter = std::make_shared<Signal::ExciterST1Simp>(
+          name + "_EXC", Logger::Level::off);
+      exciter->setParameters(params);
+      machine->addExciter(exciter);
     }
     if (pss != mPSSOverrides.end()) {
       auto params = std::make_shared<Signal::PSS1AParameters>();
@@ -643,6 +762,8 @@ Reader::buildDynamic(const CPS::SystemTopology &pf) const {
       machine->addPSS(stabiliser);
     }
     const auto gov = mGovernorOverrides.find(key);
+    const auto hydroGov = mHydroGovernorOverrides.find(key);
+    const auto steamGov = mSteamGovernorOverrides.find(key);
     if (gov != mGovernorOverrides.end()) {
       auto governor = std::make_shared<Signal::TurbineGovernorType1>(
           name + "_GOV", Logger::Level::off);
@@ -651,6 +772,46 @@ Reader::buildDynamic(const CPS::SystemTopology &pf) const {
                               gov->second.Tmin, gov->second.Tmax,
                               gov->second.OmRef);
       machine->addGovernor(governor);
+    } else if (hydroGov != mHydroGovernorOverrides.end()) {
+      auto govParams = std::make_shared<Signal::HydroGovernorParameters>();
+      govParams->R = hydroGov->second.R;
+      govParams->T1 = hydroGov->second.T1;
+      govParams->T2 = hydroGov->second.T2;
+      govParams->T3 = hydroGov->second.T3;
+      govParams->Pmax = hydroGov->second.Pmax;
+      govParams->Pmin = hydroGov->second.Pmin;
+      govParams->OmRef = hydroGov->second.OmRef;
+      auto turbParams = std::make_shared<Signal::HydroTurbineParameters>();
+      turbParams->Tw = hydroGov->second.Tw;
+      auto governor = std::make_shared<Signal::HydroTurbineGovernor>(
+          name + "_GOV", Logger::Level::off);
+      auto turbine = std::make_shared<Signal::HydroTurbine>(name + "_TURB",
+                                                            Logger::Level::off);
+      machine->addGovernorAndTurbine(governor, govParams, turbine, turbParams);
+    } else if (steamGov != mSteamGovernorOverrides.end()) {
+      auto govParams = std::make_shared<Signal::SteamGovernorParameters>();
+      govParams->R = steamGov->second.R;
+      govParams->T1 = steamGov->second.T1;
+      govParams->T2 = steamGov->second.T2;
+      govParams->T3 = steamGov->second.T3;
+      govParams->dPmax = steamGov->second.dPmax;
+      govParams->dPmin = steamGov->second.dPmin;
+      govParams->Pmax = steamGov->second.Pmax;
+      govParams->Pmin = steamGov->second.Pmin;
+      govParams->OmRef = steamGov->second.OmRef;
+      govParams->Kbc = steamGov->second.Kbc;
+      auto turbParams = std::make_shared<Signal::SteamTurbineParameters>();
+      turbParams->Fhp = steamGov->second.Fhp;
+      turbParams->Fip = steamGov->second.Fip;
+      turbParams->Flp = steamGov->second.Flp;
+      turbParams->Tch = steamGov->second.Tch;
+      turbParams->Trh = steamGov->second.Trh;
+      turbParams->Tco = steamGov->second.Tco;
+      auto governor = std::make_shared<Signal::SteamTurbineGovernor>(
+          name + "_GOV", Logger::Level::off);
+      auto turbine = std::make_shared<Signal::SteamTurbine>(name + "_TURB",
+                                                            Logger::Level::off);
+      machine->addGovernorAndTurbine(governor, govParams, turbine, turbParams);
     }
 
     machine->connect({nodeOf(g.bus)});
@@ -673,18 +834,17 @@ Reader::buildDynamic(const CPS::SystemTopology &pf) const {
   for (const auto &l : mLoads) {
     if (l.status != 1)
       continue;
-    if (l.ipMW != 0 || l.iqMvar != 0 || l.ypMW != 0 || l.yqMvar != 0)
-      fail("load " + std::to_string(l.bus) + "/" + l.id +
-           " has ZIP current/admittance terms, which are not supported");
     const double vLoad = std::abs(pfVoltage(l.bus));
+    const double vmPu = vLoad / (effectiveBaseKV(l.bus) * 1e3);
+    const auto [pMW, qMvar] = resolveLoadPowerMWMvar(l, vmPu);
     auto load = std::make_shared<typename D::Load>(loadName(l.bus, l.id),
                                                    Logger::Level::off);
     if constexpr (emt)
-      load->setParameters(Math::singlePhasePowerToThreePhase(l.pMW * 1e6),
-                          Math::singlePhasePowerToThreePhase(l.qMvar * 1e6),
+      load->setParameters(Math::singlePhasePowerToThreePhase(pMW * 1e6),
+                          Math::singlePhasePowerToThreePhase(qMvar * 1e6),
                           vLoad);
     else
-      load->setParameters(l.pMW * 1e6, l.qMvar * 1e6, vLoad);
+      load->setParameters(pMW * 1e6, qMvar * 1e6, vLoad);
     load->connect({nodeOf(l.bus)});
     comps.push_back(load);
   }
@@ -734,24 +894,84 @@ Reader::buildDynamic(const CPS::SystemTopology &pf) const {
            std::to_string(b.toBus) + " connects different voltage bases");
     const double zBase = (kvFrom * 1e3) * (kvFrom * 1e3) / sBaseVA;
     const double rPu = resolveBranchResistancePu(b);
-    if (!std::isfinite(b.xPu) || b.xPu <= 0.0)
-      fail("branch " + std::to_string(b.fromBus) + "-" +
-           std::to_string(b.toBus) + "/" + b.id +
-           " has non-positive series X; capacitive/zero-X branches need an "
-           "explicit component model");
+    const double xPu = resolveBranchReactancePu(b);
     if (!std::isfinite(b.bPu) || !std::isfinite(b.giPu) ||
         !std::isfinite(b.biPu) || !std::isfinite(b.gjPu) ||
         !std::isfinite(b.bjPu))
       fail("branch " + std::to_string(b.fromBus) + "-" +
            std::to_string(b.toBus) + "/" + b.id + " has non-finite shunt data");
     const double rOhm = rPu * zBase;
-    const double lH = b.xPu * zBase / omega;
+    const double lH = xPu * zBase / omega;
     const double cF = resolveLineCapacitanceF(b, b.fromBus);
     if (!std::isfinite(cF))
       fail("branch " + std::to_string(b.fromBus) + "-" +
            std::to_string(b.toBus) + "/" + b.id +
            " has non-finite line charging susceptance");
     const std::string name = branchName(b.fromBus, b.toBus, b.id);
+    const auto endShunt = [&](int bus, double g, double bS,
+                              const std::string &suffix) {
+      if (!std::isfinite(g) || !std::isfinite(bS))
+        fail("branch " + name + " has non-finite " + suffix +
+             " terminal shunt admittance");
+      if (g == 0.0 && bS == 0.0)
+        return;
+      addGroundElement(name + "_END_" + suffix, bus, g, bS);
+    };
+    const double vFrom = effectiveBaseKV(b.fromBus) * 1e3;
+    const double vTo = effectiveBaseKV(b.toBus) * 1e3;
+
+    if (xPu < 0.0) {
+      // Series capacitive branch (X < 0): native series R + C in SP/DP/EMT
+      // matching PF's negative-X admittance identically at fundamental freq.
+      const double xOhm = xPu * zBase;
+      const double cSeriesF = 1.0 / (omega * std::abs(xOhm));
+      if (rOhm > 0.0) {
+        const Complex v1 = pfVoltage(b.fromBus);
+        const Complex v2 = pfVoltage(b.toBus);
+        const Complex iBranch = (v1 - v2) / Complex(rOhm, xOhm);
+        const Complex vMid = v1 - iBranch * rOhm;
+        const std::string midName = name + "_SER_NODE";
+        auto midNode = std::make_shared<Node>(
+            midName, emt ? PhaseType::ABC : PhaseType::Single);
+        midNode->setInitialVoltage(vMid);
+        nodeList.push_back(midNode);
+        dynNodeByName.emplace(midName, midNode);
+        pfVoltageByNode.emplace(midName, vMid);
+
+        auto res =
+            std::make_shared<typename D::Res>(name + "_R", Logger::Level::off);
+        auto cap = std::make_shared<typename D::Cap>(name, Logger::Level::off);
+        if constexpr (emt) {
+          res->setParameters(to3(rOhm));
+          cap->setParameters(to3(cSeriesF));
+        } else {
+          res->setParameters(rOhm);
+          cap->setParameters(cSeriesF);
+        }
+        res->connect({nodeOf(b.fromBus), midNode});
+        cap->connect({midNode, nodeOf(b.toBus)});
+        comps.push_back(res);
+        comps.push_back(cap);
+      } else {
+        auto cap = std::make_shared<typename D::Cap>(name, Logger::Level::off);
+        if constexpr (emt)
+          cap->setParameters(to3(cSeriesF));
+        else
+          cap->setParameters(cSeriesF);
+        cap->connect({nodeOf(b.fromBus), nodeOf(b.toBus)});
+        comps.push_back(cap);
+      }
+      const double totalChargingS = cF * omega;
+      const double bFromS =
+          totalChargingS * 0.5 + b.biPu * sBaseVA / (vFrom * vFrom);
+      const double bToS = totalChargingS * 0.5 + b.bjPu * sBaseVA / (vTo * vTo);
+      endShunt(b.fromBus, resolveLineShuntConductanceS(b, b.fromBus, true),
+               bFromS, "FROM");
+      endShunt(b.toBus, resolveLineShuntConductanceS(b, b.toBus, false), bToS,
+               "TO");
+      continue;
+    }
+
     auto line = std::make_shared<typename D::Line>(name, Logger::Level::off);
     // PiLine handles positive total B internally. Negative total B is
     // represented by equivalent inductive end shunts, since the native line
@@ -767,17 +987,6 @@ Reader::buildDynamic(const CPS::SystemTopology &pf) const {
     line->connect({nodeOf(b.fromBus), nodeOf(b.toBus)});
     comps.push_back(line);
 
-    const auto endShunt = [&](int bus, double g, double bS,
-                              const std::string &suffix) {
-      if (!std::isfinite(g) || !std::isfinite(bS))
-        fail("branch " + name + " has non-finite " + suffix +
-             " terminal shunt admittance");
-      if (g == 0.0 && bS == 0.0)
-        return;
-      addGroundElement(name + "_END_" + suffix, bus, g, bS);
-    };
-    const double vFrom = effectiveBaseKV(b.fromBus) * 1e3;
-    const double vTo = effectiveBaseKV(b.toBus) * 1e3;
     const double externalNegativeB = cF < 0.0 ? cF * omega : 0.0;
     const double bFromS =
         externalNegativeB * 0.5 + b.biPu * sBaseVA / (vFrom * vFrom);
@@ -795,19 +1004,16 @@ Reader::buildDynamic(const CPS::SystemTopology &pf) const {
       continue;
     if (t.thirdBus != 0)
       fail("three-winding transformers are not supported");
-        const bool supportedTapSnapshot =
-        (t.winding1ControlCode == 0 ||
-         t.winding1ControlCode == 1) &&
-        t.winding1TapCorrectionTable == 0 &&
-        std::abs(t.winding1LoadDropR) <= 1e-12 &&
-        std::abs(t.winding1LoadDropX) <= 1e-12;
+    const bool supportedTapSnapshot = isTransformerControlSupported(
+        t.winding1ControlCode, t.winding1TapCorrectionTable,
+        t.winding1LoadDropR, t.winding1LoadDropX);
 
     if (!supportedTapSnapshot)
       fail("transformer " + std::to_string(t.fromBus) + "-" +
            std::to_string(t.toBus) + "/" + t.id +
-           " has unsupported tap control data. COD=1 is accepted only as a "
-           "frozen WINDV1 snapshot with TAB=0 and CR=CX=0; automatic tap "
-           "regulation is not simulated.");
+           " has unsupported tap control data under Strict policy. "
+           "Call setTransformerControlPolicy(FrozenTapSnapshotWithWarning, "
+           "reason) to freeze other tap-control modes at their RAW snapshot.");
     const auto reference = transformerReferenceWinding(t);
     const auto impedance = transformerImpedanceOhm(t, reference);
     const double v1Eff =
@@ -858,18 +1064,149 @@ Reader::buildDynamic(const CPS::SystemTopology &pf) const {
                        t.fromBus, magnetizing.first, magnetizing.second);
   }
 
+  // ---- three-winding transformers (star equivalent) ----
+  for (const auto &t3 : mThreeWindingTransformers) {
+    if (t3.status == 0)
+      continue;
+    if (mThreeWindingTransformerPolicy == ThreeWindingTransformerPolicy::Reject)
+      fail("three-winding transformer is rejected by policy");
+    const auto star = buildThreeWindingStarModel(t3);
+    const std::string starUid =
+        threeWindingStarNodeName(t3.fromBus, t3.toBus, t3.thirdBus, t3.id);
+    const auto starNodeIt = dynNodeByName.find(starUid);
+    if (starNodeIt == dynNodeByName.end())
+      fail("internal star node '" + starUid +
+           "' is missing from the power-flow topology");
+    const double vStarBase = star.starBaseKV * 1e3;
+    const double zBaseStar = vStarBase * vStarBase / sBaseVA;
+    for (int i = 0; i < 3; ++i) {
+      const auto &leg = star.legs[i];
+      if (!leg.active)
+        continue;
+      if (!isTransformerControlSupported(leg.controlCode, leg.tapTable,
+                                         leg.loadDropR, leg.loadDropX))
+        fail("three-winding transformer " + std::to_string(t3.fromBus) + "-" +
+             std::to_string(t3.toBus) + "-" + std::to_string(t3.thirdBus) +
+             "/" + t3.id + " winding " + std::to_string(leg.windingNumber) +
+             " has unsupported tap control data under Strict policy.");
+      if constexpr (emt) {
+        if (std::abs(leg.angleRad) > 1e-9)
+          fail("three-winding transformer " + std::to_string(t3.fromBus) + "-" +
+               std::to_string(t3.toBus) + "-" + std::to_string(t3.thirdBus) +
+               "/" + t3.id + " winding " + std::to_string(leg.windingNumber) +
+               " has non-zero ANG phase shift; native EMT::Ph3::Transformer "
+               "supports in-phase turns ratios only.");
+      }
+      const double v1Base = leg.extBusBaseKV * 1e3;
+      const double ratio = (leg.windingExtKV * 1e3) / vStarBase;
+      const double rOhm = leg.rStarPu * zBaseStar;
+      const double lH = (leg.xStarPu * zBaseStar) / omega;
+      const std::string legName = threeWindingLegName(
+          t3.fromBus, t3.toBus, t3.thirdBus, t3.id, leg.windingNumber);
+      auto trafo =
+          std::make_shared<typename D::Trafo>(legName, Logger::Level::off);
+      if constexpr (emt)
+        trafo->setParameters(v1Base, vStarBase, 0.0, ratio, leg.angleRad,
+                             to3(rOhm), to3(lH));
+      else
+        trafo->setParameters(v1Base, vStarBase, ratio, leg.angleRad, rOhm, lH);
+      trafo->setReferenceWinding(WindingReference::Secondary);
+      if constexpr (sp)
+        trafo->setBaseVoltage(vStarBase);
+      trafo->connect({nodeOf(leg.externalBus), starNodeIt->second});
+      comps.push_back(trafo);
+    }
+    if (star.legs[0].active && (star.mag1S != 0.0 || star.mag2S != 0.0))
+      addGroundElement(
+          threeWindingLegName(t3.fromBus, t3.toBus, t3.thirdBus, t3.id, 1) +
+              "_MAG",
+          t3.fromBus, star.mag1S, star.mag2S);
+  }
+
   auto system =
       std::make_shared<CPS::SystemTopology>(mFrequencyHz, nodeList, comps);
-  system->initWithPowerflow(pf, D::id);
 
-  // DPSim's generic transfer helper copies the PF *current* voltage matrix.
-  // A fresh PF topology has not had NRP run yet, so that matrix is zero even
-  // though RAW VM/VA is available as initialSingleVoltage(). Restore the
-  // validated operating phasors after initWithPowerflow() for every domain.
+  // O(N + M) equivalent of SystemTopology::initWithPowerflow(pf, D::id).
+  // SystemTopology::initWithPowerflow() does O(N^2 + M^2) linear scans via
+  // node(name)/component(name), which stalls on 70k-bus grids. Performing the
+  // exact same voltage and terminal-power transfer with our O(1) hash maps
+  // preserves bit-for-bit identical behaviour across SP, DP and EMT while
+  // scaling linearly to 70,000+ buses.
   for (const auto &entry : pfVoltageByNode) {
     const auto dynamicNode = dynNodeByName.find(entry.first);
     if (dynamicNode != dynNodeByName.end())
       dynamicNode->second->setInitialVoltage(entry.second);
+  }
+
+  std::unordered_map<std::string, IdentifiedObject::Ptr> dynCompByName;
+  dynCompByName.reserve(comps.size());
+  for (const auto &c : comps)
+    dynCompByName.emplace(c->name(), c);
+
+  for (const auto &compPF : pf.mComponents) {
+    const auto dynIt = dynCompByName.find(compPF->name());
+    if (dynIt == dynCompByName.end())
+      continue;
+    if (auto genPF =
+            std::dynamic_pointer_cast<SP::Ph1::SynchronGenerator>(compPF)) {
+      if (auto dynComp =
+              std::dynamic_pointer_cast<SimPowerComp<Var>>(dynIt->second))
+        if (!dynComp->terminals().empty())
+          dynComp->terminals()[0]->setPower(-genPF->getApparentPower());
+      continue;
+    }
+
+    auto pfPowerComp = std::dynamic_pointer_cast<SimPowerComp<Complex>>(compPF);
+    auto dynPowerComp =
+        std::dynamic_pointer_cast<SimPowerComp<Var>>(dynIt->second);
+    if (!pfPowerComp || !dynPowerComp)
+      continue;
+
+    const auto &pfTerminals = pfPowerComp->terminals();
+    const auto &dynTerminals = dynPowerComp->terminals();
+    const UInt targetTerminalCount = dynTerminals.size();
+    const auto pfLoad = std::dynamic_pointer_cast<SP::Ph1::Load>(pfPowerComp);
+    const auto pfShunt = std::dynamic_pointer_cast<SP::Ph1::Shunt>(pfPowerComp);
+    const bool targetIsEmtShunt =
+        emt && static_cast<bool>(
+                   std::dynamic_pointer_cast<EMT::Ph3::Shunt>(dynPowerComp));
+    UInt targetBusTerminalIdx = 0;
+    bool targetHasGroundTerminal = false;
+    if (targetTerminalCount == 2) {
+      for (UInt idx = 0; idx < targetTerminalCount; ++idx) {
+        if (dynTerminals[idx]->node()->isGround()) {
+          targetHasGroundTerminal = true;
+          targetBusTerminalIdx = 1 - idx;
+          break;
+        }
+      }
+    }
+    const bool mapsToGroundedTwoTerminalLoad =
+        (pfLoad || pfShunt) && pfTerminals.size() == 1 &&
+        targetTerminalCount == 2 && targetHasGroundTerminal;
+    if (targetTerminalCount != pfTerminals.size() &&
+        !mapsToGroundedTwoTerminalLoad)
+      continue;
+
+    for (UInt terminalIdx = 0; terminalIdx < pfTerminals.size();
+         ++terminalIdx) {
+      const UInt targetTerminalIdx =
+          mapsToGroundedTwoTerminalLoad ? targetBusTerminalIdx : terminalIdx;
+      Complex terminalPower = pfTerminals[terminalIdx]->singlePower();
+      if (pfLoad && pfTerminals.size() == 1) {
+        const Complex loadPower(**pfLoad->mActivePower,
+                                **pfLoad->mReactivePower);
+        terminalPower = targetIsEmtShunt ? -loadPower : loadPower;
+      } else if (pfShunt && pfTerminals.size() == 1) {
+        const Complex voltage =
+            dynTerminals[targetTerminalIdx]->initialSingleVoltage();
+        const Complex consumerPower =
+            std::norm(voltage) *
+            Complex(**pfShunt->mConductance, -(**pfShunt->mSusceptance));
+        terminalPower = targetIsEmtShunt ? -consumerPower : consumerPower;
+      }
+      dynTerminals[targetTerminalIdx]->setPower(terminalPower);
+    }
   }
 
   // Keep the ideal source at exactly the selected solved/RAW reference.
@@ -891,6 +1228,15 @@ Reader::buildDynamic(const CPS::SystemTopology &pf) const {
     const Complex s0 = pfMachine->second->getApparentPower();
     entry.first->setInitialValues(s0, s0.real(),
                                   nodeOf(g.bus)->initialSingleVoltage());
+  }
+  for (auto &entry : classicMachines) {
+    const GeneratorData &g = *entry.second;
+    const std::string name = generatorName(g.bus, g.id);
+    const auto pfMachine = pfMachineByName.find(name);
+    if (pfMachine == pfMachineByName.end())
+      fail("generator " + name + " is missing in the power-flow topology");
+    const Complex s0 = pfMachine->second->getApparentPower();
+    entry.first->setInitialValues(s0, s0.real());
   }
   return system;
 }
