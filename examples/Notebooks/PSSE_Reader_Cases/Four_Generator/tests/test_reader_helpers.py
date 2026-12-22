@@ -26,6 +26,7 @@ from common.reader_helpers import (  # pyright: ignore[reportMissingImports]
     DEFAULT_AUTO_MAX_BRANCH_LOGS,
     DEFAULT_AUTO_MAX_BUS_LOGS,
     DEFAULT_AUTO_MAX_GEN_LOGS,
+    apply_machine_model_selection,
     attach_bus_voltage_logs,
     attach_dynamic_logs,
     branch_signal_key,
@@ -122,8 +123,17 @@ class FakePSSEReader:
         return f"PSSE_TRANSFORMER_{fbus}_{tbus}_{tid}"
 
 
+class FakeGeneratorModelKind:
+    VBR3 = "VBR3"
+    VBR4 = "VBR4"
+    VBR5 = "VBR5"
+    VBR6a = "VBR6a"
+    VBR6b = "VBR6b"
+
+
 class FakeDPSim:
     PSSEReader = FakePSSEReader
+    PSSEGeneratorModelKind = FakeGeneratorModelKind
 
 
 class ReaderHelperTests(unittest.TestCase):
@@ -580,6 +590,81 @@ class ReaderHelperTests(unittest.TestCase):
         self.assertIn("v_bus151", logged["buses"])
         self.assertEqual(len(logged["generators"]), DEFAULT_AUTO_MAX_GEN_LOGS)
         self.assertIn("70_1", logged["generators"])  # largest MVA retained
+
+    def test_apply_machine_model_selection(self):
+        state = {"model": None, "reason": None, "cleared": 0}
+
+        def set_default(model, reason):
+            state["model"] = model
+            state["reason"] = reason
+
+        def clear_default():
+            state["model"] = None
+            state["cleared"] += 1
+
+        fake_reader = SimpleNamespace(
+            set_default_generator_model=set_default,
+            clear_default_generator_model=clear_default,
+        )
+        self.assertEqual(
+            apply_machine_model_selection(fake_reader, FakeDPSim, "VBR4"),
+            "VBR4",
+        )
+        self.assertEqual(state["model"], "VBR4")
+        self.assertIn("VBR4", state["reason"])
+
+        self.assertEqual(
+            apply_machine_model_selection(fake_reader, FakeDPSim, "vbr6a"),
+            "VBR6a",
+        )
+        self.assertEqual(state["model"], "VBR6a")
+
+        self.assertEqual(
+            apply_machine_model_selection(fake_reader, FakeDPSim, "auto"),
+            "auto",
+        )
+        self.assertIsNone(state["model"])
+        self.assertEqual(state["cleared"], 1)
+
+        with self.assertRaises(ValueError):
+            apply_machine_model_selection(fake_reader, FakeDPSim, "VBR99")
+
+    def test_helpers_avoid_linear_node_and_component_lookups(self):
+        class CountingSystem(FakeSystem):
+            def __init__(self, nodes, components):
+                super().__init__(nodes, components)
+                self.node_lookups = 0
+                self.component_lookups = 0
+
+            def node(self, name):
+                self.node_lookups += 1
+                return super().node(name)
+
+            def component(self, name):
+                self.component_lookups += 1
+                for comp in self.components:
+                    if comp.name() == name:
+                        return comp
+                return None
+
+        system = CountingSystem(
+            {
+                "Bus_1": FakeNode(self.pf_results["v_bus1"].values[-1]),
+                "Bus_2": FakeNode(self.pf_results["v_bus2"].values[-1]),
+            },
+            components=[
+                FakeComponent("PSSE_GEN_1_1"),
+                FakeComponent("PSSE_GEN_2_1"),
+                FakeComponent("PSSE_BRANCH_1_2_1"),
+            ],
+        )
+        attach_bus_voltage_logs(FakeLogger(), self.reader, system, FakeDPSim)
+        attach_dynamic_logs(FakeLogger(), self.reader, system, FakeDPSim)
+        validate_dynamic_initial_voltages(
+            self.reader, system, FakeDPSim, self.pf_results
+        )
+        self.assertEqual(system.node_lookups, 0)
+        self.assertEqual(system.component_lookups, 0)
 
 
 if __name__ == "__main__":

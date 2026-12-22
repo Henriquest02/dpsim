@@ -259,22 +259,45 @@ def branch_signal_key(from_bus: int, to_bus: int, branch_id: str) -> str:
     return f"{int(from_bus)}_{int(to_bus)}_{safe_signal_token(branch_id)}"
 
 
+def _nodes_by_name(system: Any) -> dict[str, Any] | None:
+    """Index `system.nodes` by name in one O(N) pass when `.name()` exists."""
+    nodes = list(system.nodes)
+    if nodes and hasattr(nodes[0], "name"):
+        return {node.name(): node for node in nodes}
+    if not nodes:
+        return {}
+    return None
+
+
+def _lookup_node(
+    system: Any, name: str, nodes_by_name: dict[str, Any] | None
+) -> Any:
+    if nodes_by_name is not None:
+        if name in nodes_by_name:
+            return nodes_by_name[name]
+        raise KeyError(f"Node '{name}' not found in system topology.")
+    return system.node(name)
+
+
 def connected_bus_numbers(
-    reader: Any, system: Any, dpsimpy: Any
+    reader: Any,
+    system: Any,
+    dpsimpy: Any,
+    nodes_by_name: dict[str, Any] | None = None,
 ) -> list[int]:
     """Return sorted active RAW bus numbers that actually exist in `system`.
 
     Filters out isolated (`IDE=4`) buses and any active bus omitted from
     `system` (e.g., an unconnected `IDE=1` bus with no incident elements).
     """
-    nodes = list(system.nodes)
-    if nodes and hasattr(nodes[0], "name"):
-        present_names = {node.name() for node in nodes}
+    if nodes_by_name is None:
+        nodes_by_name = _nodes_by_name(system)
+    if nodes_by_name is not None:
         return sorted(
             int(bus.number)
             for bus in reader.buses
             if getattr(bus, "type", 1) != 4
-            and _node_name(dpsimpy, bus.number) in present_names
+            and _node_name(dpsimpy, bus.number) in nodes_by_name
         )
 
     connected: list[int] = []
@@ -297,7 +320,10 @@ def attach_bus_voltage_logs(
     log_buses: Iterable[int] | None = None,
 ) -> list[int]:
     """Log the voltage attribute of connected active RAW buses."""
-    connected = connected_bus_numbers(reader, system, dpsimpy)
+    nodes_by_name = _nodes_by_name(system)
+    connected = connected_bus_numbers(
+        reader, system, dpsimpy, nodes_by_name=nodes_by_name
+    )
     if log_buses is not None:
         requested = {int(b) for b in log_buses}
         target = [b for b in connected if b in requested]
@@ -305,7 +331,9 @@ def attach_bus_voltage_logs(
         target = connected
     logged_buses: list[int] = []
     for number in target:
-        node = system.node(_node_name(dpsimpy, number))
+        node = _lookup_node(
+            system, _node_name(dpsimpy, number), nodes_by_name
+        )
         logger.log_attribute(f"v_bus{number}", "v", node)
         logged_buses.append(number)
     return logged_buses
@@ -437,7 +465,10 @@ def attach_dynamic_logs(
     }
 
     # 1) Connected active bus voltages (explicit subset or auto-capped)
-    connected_buses = connected_bus_numbers(reader, system, dpsimpy)
+    nodes_by_name = _nodes_by_name(system)
+    connected_buses = connected_bus_numbers(
+        reader, system, dpsimpy, nodes_by_name=nodes_by_name
+    )
     if log_buses is not None:
         requested = {int(b) for b in log_buses}
         target_buses = [b for b in connected_buses if b in requested]
@@ -463,13 +494,13 @@ def attach_dynamic_logs(
             target_buses = connected_buses
 
     for number in target_buses:
-        node = system.node(_node_name(dpsimpy, number))
+        node = _lookup_node(
+            system, _node_name(dpsimpy, number), nodes_by_name
+        )
         col = f"v_bus{number}"
         logger.log_attribute(col, "v", node)
         logged["buses"].append(col)
 
-    has_component_lookup = callable(getattr(system, "component", None))
-    large_component_list = len(system.components) > 500
     comps_by_name: dict[str, Any] | None = None
 
     def _get_comps_by_name() -> dict[str, Any]:
@@ -492,61 +523,9 @@ def attach_dynamic_logs(
         max_gen_logs, DEFAULT_AUTO_MAX_GEN_LOGS, "max_gen_logs"
     )
     fb = int(fault_bus) if fault_bus is not None else None
-    active_gens = [
-        gen for gen in reader.generators if getattr(gen, "status", 1) == 1
-    ]
-    dyn_gens: list[tuple[Any, Any]] = []
-    if (
-        gen_cap is not None
-        and has_component_lookup
-        and large_component_list
-        and len(active_gens) > gen_cap
-    ):
-        ranked_gens = sorted(
-            active_gens,
-            key=lambda g: (
-                0 if (fb is not None and int(g.bus) == fb) else 1,
-                -float(getattr(g, "mbase_mva", 0.0)),
-                int(g.bus),
-                safe_signal_token(g.id),
-            ),
-        )
-        max_misses = max(200, 4 * gen_cap)
-        misses = 0
-        fallback_needed = False
-        for gen in ranked_gens:
-            if len(dyn_gens) >= gen_cap:
-                break
-            comp_name = dpsimpy.PSSEReader.generator_name(
-                int(gen.bus), str(gen.id)
-            )
-            comp = system.component(comp_name)
-            if comp is not None:
-                dyn_gens.append((gen, comp))
-            else:
-                misses += 1
-                if misses >= max_misses:
-                    fallback_needed = True
-                    break
-        if fallback_needed:
-            dyn_gens = dynamic_generators(
-                reader, system, dpsimpy, comps_by_name=_get_comps_by_name()
-            )
-        else:
-            dyn_gens.sort(
-                key=lambda pair: (
-                    int(pair[0].bus), safe_signal_token(pair[0].id)
-                )
-            )
-            if len(dyn_gens) == gen_cap:
-                print(
-                    f"attach_dynamic_logs: capping dynamic-generator logs to "
-                    f"{len(dyn_gens)} of {len(active_gens)} active machines."
-                )
-    else:
-        dyn_gens = dynamic_generators(
-            reader, system, dpsimpy, comps_by_name=_get_comps_by_name()
-        )
+    dyn_gens = dynamic_generators(
+        reader, system, dpsimpy, comps_by_name=_get_comps_by_name()
+    )
 
     if gen_cap is not None and len(dyn_gens) > gen_cap:
         ranked = sorted(
@@ -627,31 +606,7 @@ def attach_dynamic_logs(
         max_branch_logs, DEFAULT_AUTO_MAX_BRANCH_LOGS, "max_branch_logs"
     )
     branch_items: list[tuple[str, str, str, Any, tuple[int, int]]] = []
-    if (
-        cap is not None
-        and has_component_lookup
-        and large_component_list
-        and comps_by_name is None
-        and len(branch_candidates) > cap
-    ):
-        if fb is not None:
-            branch_candidates.sort(key=lambda item: 0 if fb in item[4] else 1)
-        for bucket, col_name, key, comp_name, ends in branch_candidates:
-            if len(branch_items) >= cap:
-                break
-            comp = system.component(comp_name)
-            if comp is not None:
-                branch_items.append((bucket, col_name, key, comp, ends))
-        if len(branch_items) == cap:
-            suffix = (
-                f" (prioritizing Bus {fb})." if fb is not None else "."
-            )
-            print(
-                f"attach_dynamic_logs: capping branch/transformer current "
-                f"logs to {cap} of {len(branch_candidates)} active "
-                f"elements{suffix}"
-            )
-    elif branch_candidates:
+    if branch_candidates:
         comp_map = _get_comps_by_name()
         for bucket, col_name, key, comp_name, ends in branch_candidates:
             comp = comp_map.get(comp_name)
@@ -693,6 +648,7 @@ def save_run_metadata(
     fault_bus: int | None = None,
     t_fault_on: float | None = None,
     t_fault_clear: float | None = None,
+    machine_model: str | None = None,
 ) -> Path:
     """Write lightweight run metadata next to the DPSim CSV."""
     target = Path(log_dir) / "run_metadata.json"
@@ -717,6 +673,9 @@ def save_run_metadata(
             float(t_fault_clear)
             if (has_fault and t_fault_clear is not None)
             else None
+        ),
+        "machine_model": (
+            str(machine_model) if machine_model is not None else None
         ),
     }
     target.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
@@ -827,8 +786,11 @@ def validate_dynamic_initial_voltages(
     node; it does not compare an instantaneous EMT waveform sample to an RMS
     phasor.
     """
+    nodes_by_name = _nodes_by_name(system_dynamic)
     rows = []
-    for number in connected_bus_numbers(reader, system_dynamic, dpsimpy):
+    for number in connected_bus_numbers(
+        reader, system_dynamic, dpsimpy, nodes_by_name=nodes_by_name
+    ):
         key = f"v_bus{number}"
         if key not in pf_results:
             raise KeyError(
@@ -837,7 +799,9 @@ def validate_dynamic_initial_voltages(
             )
 
         v_pf = last_complex_value(pf_results[key])
-        node = system_dynamic.node(_node_name(dpsimpy, number))
+        node = _lookup_node(
+            system_dynamic, _node_name(dpsimpy, number), nodes_by_name
+        )
         try:
             v_initial = complex(node.initial_single_voltage())
         except Exception as exc:
@@ -872,6 +836,61 @@ def validate_dynamic_initial_voltages(
         })
 
     return pd.DataFrame(rows).set_index("Bus")
+
+
+_MACHINE_MODEL_ATTRS = {
+    "vbr3": "VBR3",
+    "vbr4": "VBR4",
+    "vbr5": "VBR5",
+    "vbr6a": "VBR6a",
+    "vbr6b": "VBR6b",
+}
+
+
+def apply_machine_model_selection(
+    reader: Any,
+    dpsimpy: Any,
+    machine_model: Any = "auto",
+    reason: str | None = None,
+) -> str:
+    """Apply the user-selected DPSim VBR machine order on `reader`.
+
+    Parameters
+    ----------
+    machine_model:
+        ``"auto"`` or ``None`` uses the Reader's DYR-derived default
+        (``GENSAE``/``GENSAL`` -> ``VBR5``, ``GENROU``/``GENROE`` -> ``VBR6b``).
+        Otherwise pass ``"VBR3"``, ``"VBR4"``, ``"VBR5"``, ``"VBR6a"``,
+        ``"VBR6b"``, or a ``dpsimpy.PSSEGeneratorModelKind`` value.
+    """
+    if machine_model is None:
+        reader.clear_default_generator_model()
+        return "auto"
+
+    if isinstance(machine_model, str):
+        cleaned = machine_model.strip()
+        if cleaned == "" or cleaned.lower() == "auto":
+            reader.clear_default_generator_model()
+            return "auto"
+        attr = _MACHINE_MODEL_ATTRS.get(cleaned.lower())
+        if attr is None:
+            valid = ", ".join(["'auto'"] + [f"'{v}'" for v in _MACHINE_MODEL_ATTRS.values()])
+            raise ValueError(
+                f"Invalid MACHINE_MODEL={machine_model!r}. Choose one of: {valid}."
+            )
+        kind = getattr(dpsimpy.PSSEGeneratorModelKind, attr)
+        label = attr
+    else:
+        kind = machine_model
+        label = getattr(kind, "name", str(kind))
+
+    note = (
+        reason
+        if reason
+        else f"User-selected study-wide VBR machine order ({label})."
+    )
+    reader.set_default_generator_model(kind, note)
+    return label
 
 
 def validate_time_settings(

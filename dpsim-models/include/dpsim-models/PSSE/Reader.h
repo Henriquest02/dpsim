@@ -547,9 +547,10 @@ public:
   double effectiveWindingVoltageKV(const TransformerData &transformer,
                                    TransformerReferenceWinding winding) const;
   /// Transformer leakage impedance in ohms referred to the selected winding.
-  /// CZ=1/2/3 are converted according to the PSS/E RAW definitions. The
-  /// source impedance is always Winding-1-referred on NOMV1 (or bus-I BASKV
-  /// when NOMV1=0), then referred to the requested native DPSim winding.
+  /// CZ=1/2/3 are converted according to the PSS/E RAW definitions and scaled
+  /// to the effective winding voltage (including off-nominal WINDV tap) so
+  /// that DPSim's Transformer admittance matrix matches PSS/E identically
+  /// regardless of which winding is chosen as reference.
   std::pair<double, double>
   transformerImpedanceOhm(const TransformerData &transformer,
                           TransformerReferenceWinding winding) const;
@@ -685,8 +686,19 @@ public:
   GeneratorRepresentation
   generatorRepresentation(int bus, const std::string &machineId) const;
 
-  // D10: explicit DPSim machine-order choice. This is needed, for example,
-  // when the New England notebook intentionally represents GENROU as VBR4.
+  // D10: explicit DPSim machine-order choice. A study-wide default applies to
+  // all reduced-order VBR machines (GENROU/GENROE/GENSAL/GENSAE) while leaving
+  // classical GENCLS and NetworkInjection/Ignore generators untouched. A
+  // per-generator override always takes precedence over the study-wide default.
+  void setDefaultGeneratorModel(GeneratorModelKind model,
+                                const std::string &reason);
+  void clearDefaultGeneratorModel();
+  bool hasDefaultGeneratorModel() const noexcept {
+    return mDefaultGeneratorModel.has_value();
+  }
+  std::optional<GeneratorModelKind> defaultGeneratorModel() const noexcept {
+    return mDefaultGeneratorModel;
+  }
   void setGeneratorModelOverride(int bus, const std::string &machineId,
                                  GeneratorModelKind model,
                                  const std::string &reason);
@@ -795,6 +807,7 @@ private:
   std::map<MachineKey, SteamTurbineGovernorOverride> mSteamGovernorOverrides;
   std::map<std::tuple<int, std::string, std::string>, L0Policy> mL0Policies;
   std::map<MachineKey, GeneratorRepresentation> mGeneratorRepresentations;
+  std::optional<GeneratorModelKind> mDefaultGeneratorModel;
   std::map<MachineKey, GeneratorModelKind> mGeneratorModelOverrides;
   DynamicLoadRepresentation mDynamicLoadRepresentation =
       DynamicLoadRepresentation::Unspecified;

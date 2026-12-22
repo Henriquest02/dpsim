@@ -779,8 +779,8 @@ std::shared_ptr<CPS::SystemTopology> Reader::buildPowerFlowTopology() const {
     requireFinite(phase, transformerLabel + " effective phase shift");
     const std::string name = Reader::transformerName(
         transformer.fromBus, transformer.toBus, transformer.id);
-    auto component =
-        std::make_shared<SP::Ph1::Transformer>(name, name, Logger::Level::off);
+    auto component = std::make_shared<SP::Ph1::Transformer>(
+        name, name, Logger::Level::off, rOhm > 0.0);
     // Keep magnetizing admittance as an explicit native shunt at winding 1.
     // SBASE12 is used only where PSS/E specifies it as a per-unit conversion
     // base; it is not misused as a transformer nameplate rating.
@@ -848,8 +848,8 @@ std::shared_ptr<CPS::SystemTopology> Reader::buildPowerFlowTopology() const {
       requireFinitePositive(ratio, "3W transformer turns ratio");
       const std::string legName = Reader::threeWindingLegName(
           t3.fromBus, t3.toBus, t3.thirdBus, t3.id, leg.windingNumber);
-      auto comp = std::make_shared<SP::Ph1::Transformer>(legName, legName,
-                                                         Logger::Level::off);
+      auto comp = std::make_shared<SP::Ph1::Transformer>(
+          legName, legName, Logger::Level::off, rOhm > 0.0);
       comp->setParameters(v1Base, vStarBase, ratio, leg.angleRad, rOhm,
                           xOhm / omega);
       comp->setReferenceWinding(WindingReference::Secondary);

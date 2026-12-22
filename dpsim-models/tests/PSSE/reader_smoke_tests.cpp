@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <dpsim-models/Components.h>
 #include <dpsim-models/PSSE/Reader.h>
 #include <dpsim-models/SystemTopology.h>
 #include <filesystem>
@@ -561,12 +562,16 @@ int main(int argc, char **argv) {
   const double nominal2KV = neTransformer.effectiveBaseKV(neT.toBus);
   assert(std::abs(nominal1KV - 345.0) < 1e-9);
   assert(std::abs(nominal2KV - 345.0) < 1e-9);
-  const double zBaseW1 = nominal1KV * nominal1KV / 100.0;
-  const double referralW1ToW2 =
-      (nominal2KV / nominal1KV) * (nominal2KV / nominal1KV);
-  assert(std::abs(zNeW1.second - neT.xPu * zBaseW1) < 1e-8);
-  assert(std::abs(zNeW2.second - neT.xPu * zBaseW1 * referralW1ToW2) <
-         1e-8);
+  const double eff1KV = neTransformer.effectiveWindingVoltageKV(
+      neT, CPS::PSSE::TransformerReferenceWinding::Winding1);
+  const double eff2KV = neTransformer.effectiveWindingVoltageKV(
+      neT, CPS::PSSE::TransformerReferenceWinding::Winding2);
+  const double zBaseEffW1 = eff1KV * eff1KV / 100.0;
+  const double zBaseEffW2 = eff2KV * eff2KV / 100.0;
+  assert(std::abs(zNeW1.second - neT.xPu * zBaseEffW1) < 1e-8);
+  assert(std::abs(zNeW2.second - neT.xPu * zBaseEffW2) < 1e-8);
+  const double tapRatioSq = (eff1KV / eff2KV) * (eff1KV / eff2KV);
+  assert(std::abs(zNeW1.second - zNeW2.second * tapRatioSq) < 1e-8);
   neTransformer.setTransformerReferenceWinding(
       neT.fromBus, neT.toBus, neT.id,
       CPS::PSSE::TransformerReferenceWinding::Winding2);
@@ -602,7 +607,10 @@ int main(int argc, char **argv) {
                       syntheticTransformer,
                       CPS::PSSE::TransformerReferenceWinding::Winding2) -
                   0.99 * busJBaseKV) < 1e-9);
-  const double zBaseW1Synthetic = busIBaseKV * busIBaseKV / 100.0;
+  const double zBaseW1Synthetic =
+      (1.04 * busIBaseKV) * (1.04 * busIBaseKV) / 100.0;
+  const double zBaseW2Synthetic =
+      (0.99 * busJBaseKV) * (0.99 * busJBaseKV) / 100.0;
   const double rPuFromLoss = 100000.0 / (100.0 * 1e6);
   const double xPuFromMagnitude =
       std::sqrt(0.10 * 0.10 - rPuFromLoss * rPuFromLoss);
@@ -612,9 +620,8 @@ int main(int argc, char **argv) {
       syntheticTransformer, CPS::PSSE::TransformerReferenceWinding::Winding2);
   assert(std::abs(cz3W1.first - rPuFromLoss * zBaseW1Synthetic) < 1e-10);
   assert(std::abs(cz3W1.second - xPuFromMagnitude * zBaseW1Synthetic) < 1e-10);
-  const double nominalReferral = (busJBaseKV / busIBaseKV) *
-                                 (busJBaseKV / busIBaseKV);
-  assert(std::abs(cz3W2.second - cz3W1.second * nominalReferral) < 1e-10);
+  assert(std::abs(cz3W2.first - rPuFromLoss * zBaseW2Synthetic) < 1e-10);
+  assert(std::abs(cz3W2.second - xPuFromMagnitude * zBaseW2Synthetic) < 1e-10);
   const auto cm1 =
       threeMibTransformer.transformerMagnetizingAdmittanceS(syntheticTransformer);
   const double cm1Scale = 100.0 * 1e6 /
@@ -699,9 +706,11 @@ int main(int argc, char **argv) {
     assert(std::isfinite(z.first) && std::isfinite(z.second));
   }
 
-  // Transformer tap conversion regression: fixed taps are represented in
-  // the ideal ratio, while RAW leakage impedance remains on the nominal
-  // Winding-1 base and is referred to Winding-2 by the nominal-voltage ratio.
+  // Transformer tap conversion regression: Z_ohm referred to winding k scales
+  // with effectiveWindingVoltageKV(t, k)^2 so that DPSim's Transformer
+  // (impedance on reference winding, ideal ratio on non-reference winding)
+  // stamps the exact PSS/E Y-bus (Y_11 = y/t1^2, Y_22 = y/t2^2) and is
+  // invariant between Winding1 and Winding2 reference choices.
   {
     auto tapped = threeMibTransformer.transformers().front();
     tapped.cw = 3;
@@ -722,18 +731,20 @@ int main(int argc, char **argv) {
         tapped, CPS::PSSE::TransformerReferenceWinding::Winding1);
     const auto zW2Tapped = threeMibTransformer.transformerImpedanceOhm(
         tapped, CPS::PSSE::TransformerReferenceWinding::Winding2);
-    assert(std::abs(zW1Tapped.first - zW1Nominal.first) < 1e-12);
-    assert(std::abs(zW1Tapped.second - zW1Nominal.second) < 1e-12);
+    const double tapSq = 1.05 * 1.05;
+    assert(std::abs(zW1Tapped.first - zW1Nominal.first * tapSq) < 1e-12);
+    assert(std::abs(zW1Tapped.second - zW1Nominal.second * tapSq) < 1e-12);
     assert(std::abs(zW2Tapped.first - zW2Nominal.first) < 1e-12);
     assert(std::abs(zW2Tapped.second - zW2Nominal.second) < 1e-12);
     assert(std::abs(zW2Nominal.first - zW1Nominal.first * 0.25) < 1e-12);
-    const double ratioNominal =
+    const double ratioTapped =
         threeMibTransformer.effectiveWindingVoltageKV(
             tapped, CPS::PSSE::TransformerReferenceWinding::Winding1) /
         threeMibTransformer.effectiveWindingVoltageKV(
             tapped, CPS::PSSE::TransformerReferenceWinding::Winding2);
-    assert(std::abs(ratioNominal - 2.10) < 1e-12);
-    std::cout << "PASS transformer tap: ideal ratio changes; referred leakage Z does not\n";
+    assert(std::abs(ratioTapped - 2.10) < 1e-12);
+    assert(std::abs(zW1Tapped.second - zW2Tapped.second * ratioTapped * ratioTapped) < 1e-12);
+    std::cout << "PASS transformer tap: Winding1/Winding2 match PSS/E Y-bus and are invariant\n";
   }
 
   // Parser regression fixtures for separately emitted RAW section markers,
@@ -1294,10 +1305,38 @@ int main(int argc, char **argv) {
       assert(zrRejected);
     }
 
+    // Study-wide default VBR model selection: applies to reduced-order VBR
+    // machines (leaving GENCLS untouched), yields to per-machine overrides,
+    // and can be cleared back to auto.
+    assert(!r.hasDefaultGeneratorModel());
+    assert(!r.defaultGeneratorModel().has_value());
+    r.setDefaultGeneratorModel(CPS::PSSE::GeneratorModelKind::VBR4,
+                               "Test study-wide VBR4 selection");
+    assert(r.hasDefaultGeneratorModel());
+    assert(*r.defaultGeneratorModel() == CPS::PSSE::GeneratorModelKind::VBR4);
+    const auto spVbr4 = r.buildDynamicTopology(CPS::Domain::SP, *pf);
+    assert(spVbr4 != nullptr);
+    // Bus 1 has an explicit per-generator VBR3 override (takes precedence);
+    // Buses 2 and 3 use the study-wide default VBR4; Bus 4 is GENCLS (TrStab).
+    assert(spVbr4->component<CPS::SP::Ph1::SynchronGenerator3OrderVBR>(
+               Reader::generatorName(1, "1")) != nullptr);
+    assert(spVbr4->component<CPS::SP::Ph1::SynchronGenerator4OrderVBR>(
+               Reader::generatorName(2, "1")) != nullptr);
+    assert(spVbr4->component<CPS::SP::Ph1::SynchronGenerator4OrderVBR>(
+               Reader::generatorName(3, "1")) != nullptr);
+    assert(spVbr4->component<CPS::SP::Ph1::SynchronGeneratorTrStab>(
+               Reader::generatorName(4, "1")) != nullptr);
+    r.clearDefaultGeneratorModel();
+    assert(!r.hasDefaultGeneratorModel());
+    const auto spAuto = r.buildDynamicTopology(CPS::Domain::SP, *pf);
+    assert(spAuto->component<CPS::SP::Ph1::SynchronGenerator6bOrderVBR>(
+               Reader::generatorName(3, "1")) != nullptr);
+
     std::filesystem::remove_all(dir);
     std::cout << "PASS native cross-domain models: VBR3, GENCLS (TrStab), "
-                 "ExciterDC1/DC1Simp/ST1Simp, Hydro/Steam governors, and "
-                 "series capacitive branch (X < 0) across PF/SP/DP/EMT\n";
+                 "default VBR selection, ExciterDC1/DC1Simp/ST1Simp, "
+                 "Hydro/Steam governors, and series capacitive branch (X < 0) "
+                 "across PF/SP/DP/EMT\n";
   }
   return 0;
 }

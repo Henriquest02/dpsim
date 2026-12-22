@@ -686,6 +686,18 @@ void addPSSEReader(py::module_ m) {
            "machine_id"_a)
       .def("generator_representation",
            &CPS::PSSE::Reader::generatorRepresentation, "bus"_a, "machine_id"_a)
+      .def("set_default_generator_model",
+           &CPS::PSSE::Reader::setDefaultGeneratorModel, "model"_a, "reason"_a)
+      .def("clear_default_generator_model",
+           &CPS::PSSE::Reader::clearDefaultGeneratorModel)
+      .def_property_readonly("has_default_generator_model",
+                             &CPS::PSSE::Reader::hasDefaultGeneratorModel)
+      .def_property_readonly(
+          "default_generator_model",
+          [](const CPS::PSSE::Reader &r) -> py::object {
+            const auto model = r.defaultGeneratorModel();
+            return model ? py::cast(*model) : py::none();
+          })
       .def("set_generator_model_override",
            &CPS::PSSE::Reader::setGeneratorModelOverride, "bus"_a,
            "machine_id"_a, "model"_a, "reason"_a)

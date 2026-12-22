@@ -298,8 +298,13 @@ Reader::buildDynamic(const CPS::SystemTopology &pf) const {
   // the full solved/RAW phasor rather than the scheduled VS magnitude: Q limits
   // or a RAW initial point can make those values differ at t=0.
   const auto addSource = [&](const std::string &name, int bus) {
-    auto source =
-        std::make_shared<typename D::Source>(name, Logger::Level::off);
+    std::shared_ptr<typename D::Source> source;
+    if constexpr (sp)
+      source = std::make_shared<typename D::Source>(name, Logger::Level::off);
+    else
+      // Use direct MNA mode in DP/EMT (no child VoltageSource subcomponent).
+      source = std::make_shared<typename D::Source>(name, false,
+                                                    Logger::Level::off);
     const Complex operatingVoltage = pfVoltage(bus);
     const Complex ref =
         std::polar(std::abs(operatingVoltage), std::arg(operatingVoltage));
@@ -501,8 +506,15 @@ Reader::buildDynamic(const CPS::SystemTopology &pf) const {
              " (GENCLS): VBR model overrides do not apply to classical GENCLS");
       const double S = resolveMachineBaseMVA() * 1e6;
       const std::string name = generatorName(g.bus, g.id);
-      auto classic =
-          std::make_shared<typename D::TrStab>(name, Logger::Level::off);
+      std::shared_ptr<typename D::TrStab> classic;
+      if constexpr (D::id == Domain::DP)
+        // Use direct MNA mode in DP (no child VoltageSource/Inductor).
+        // EMT::Ph3::SynchronGeneratorTrStab is already direct-only.
+        classic = std::make_shared<typename D::TrStab>(name, false,
+                                                       Logger::Level::off);
+      else
+        classic =
+            std::make_shared<typename D::TrStab>(name, Logger::Level::off);
       classic->setStandardParametersPU(S, baseV, mFrequencyHz, xdt, H, 0.0,
                                        damping);
       if constexpr (!emt)
@@ -522,6 +534,8 @@ Reader::buildDynamic(const CPS::SystemTopology &pf) const {
            " has too few parameters");
     GeneratorModelKind kind =
         md.salient ? GeneratorModelKind::VBR5 : GeneratorModelKind::VBR6b;
+    if (mDefaultGeneratorModel)
+      kind = *mDefaultGeneratorModel;
     if (hasGeneratorModelOverride(g.bus, g.id))
       kind = generatorModelOverride(g.bus, g.id);
     if (md.salient) { // T'do T''do T''qo H D Xd Xq X'd X''d Xl S1 S12
@@ -837,8 +851,14 @@ Reader::buildDynamic(const CPS::SystemTopology &pf) const {
     const double vLoad = std::abs(pfVoltage(l.bus));
     const double vmPu = vLoad / (effectiveBaseKV(l.bus) * 1e3);
     const auto [pMW, qMvar] = resolveLoadPowerMWMvar(l, vmPu);
-    auto load = std::make_shared<typename D::Load>(loadName(l.bus, l.id),
-                                                   Logger::Level::off);
+    std::shared_ptr<typename D::Load> load;
+    if constexpr (sp)
+      load = std::make_shared<typename D::Load>(loadName(l.bus, l.id),
+                                                Logger::Level::off);
+    else
+      // Use direct MNA mode in DP/EMT RXLoad (no child R/L/C subcomponents).
+      load = std::make_shared<typename D::Load>(loadName(l.bus, l.id), false,
+                                                Logger::Level::off);
     if constexpr (emt)
       load->setParameters(Math::singlePhasePowerToThreePhase(pMW * 1e6),
                           Math::singlePhasePowerToThreePhase(qMvar * 1e6),
@@ -972,7 +992,15 @@ Reader::buildDynamic(const CPS::SystemTopology &pf) const {
       continue;
     }
 
-    auto line = std::make_shared<typename D::Line>(name, Logger::Level::off);
+    std::shared_ptr<typename D::Line> line;
+    if constexpr (emt)
+      // Use direct MNA mode in EMT PiLine (no child R/L/C subcomponents).
+      // DP::Ph1::PiLine stays on subcomponents until DP_Ph1_PiLine.cpp's direct
+      // RHS stamp includes terminal0's shunt capacitance history term.
+      line =
+          std::make_shared<typename D::Line>(name, false, Logger::Level::off);
+    else
+      line = std::make_shared<typename D::Line>(name, Logger::Level::off);
     // PiLine handles positive total B internally. Negative total B is
     // represented by equivalent inductive end shunts, since the native line
     // setter has a capacitance parameter rather than a signed susceptance.
@@ -1041,8 +1069,18 @@ Reader::buildDynamic(const CPS::SystemTopology &pf) const {
              "EMT-compatible transformer model.");
     }
     const double lH = impedance.second / omega;
-    auto trafo = std::make_shared<typename D::Trafo>(
-        transformerName(t.fromBus, t.toBus, t.id), Logger::Level::off);
+    const std::string trafoName = transformerName(t.fromBus, t.toBus, t.id);
+    const bool withResistiveLosses = impedance.first > 0.0;
+    std::shared_ptr<typename D::Trafo> trafo;
+    if constexpr (emt)
+      // Use direct MNA mode in EMT Transformer (no child R/L subcomponents).
+      // DP::Ph1::Transformer stays on subcomponents until DP_Ph1_Transformer.cpp
+      // stamps Complex(-1., 0.)/Complex(1., 0.) instead of Real scalars.
+      trafo = std::make_shared<typename D::Trafo>(
+          trafoName, trafoName, false, Logger::Level::off, withResistiveLosses);
+    else
+      trafo = std::make_shared<typename D::Trafo>(
+          trafoName, trafoName, Logger::Level::off, withResistiveLosses);
     if constexpr (emt)
       trafo->setParameters(v1Base, v2Base, 0.0, ratio, phase,
                            to3(impedance.first), to3(lH));
@@ -1103,8 +1141,14 @@ Reader::buildDynamic(const CPS::SystemTopology &pf) const {
       const double lH = (leg.xStarPu * zBaseStar) / omega;
       const std::string legName = threeWindingLegName(
           t3.fromBus, t3.toBus, t3.thirdBus, t3.id, leg.windingNumber);
-      auto trafo =
-          std::make_shared<typename D::Trafo>(legName, Logger::Level::off);
+      const bool withResistiveLosses = rOhm > 0.0;
+      std::shared_ptr<typename D::Trafo> trafo;
+      if constexpr (emt)
+        trafo = std::make_shared<typename D::Trafo>(
+            legName, legName, false, Logger::Level::off, withResistiveLosses);
+      else
+        trafo = std::make_shared<typename D::Trafo>(
+            legName, legName, Logger::Level::off, withResistiveLosses);
       if constexpr (emt)
         trafo->setParameters(v1Base, vStarBase, 0.0, ratio, leg.angleRad,
                              to3(rOhm), to3(lH));

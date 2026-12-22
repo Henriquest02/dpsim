@@ -534,32 +534,33 @@ Reader::transformerImpedanceOhm(const TransformerData &t,
     throw std::runtime_error("PSSE Reader: unsupported transformer CZ code " +
                              std::to_string(t.cz));
 
-  // PSS/E specifies the leakage impedance R1-2/X1-2 on Winding-1's voltage
-  // base, independent of WINDV1/WINDV2 and independent of which side DPSim
-  // will use as its numerical reference winding. Under CW=1 and CZ=1, both
-  // turns ratios and impedances are on the bus voltage base (BASKV / override);
-  // under CZ=2/3 or CW=3, NOMV1 (falling back to BASKV when NOMV1=0) applies.
-  const bool useBusBase = (t.cw == 1 && t.cz == 1);
-  const double vBase1KV = (!useBusBase && t.nominal1KV > 0.0)
-                              ? t.nominal1KV
-                              : effectiveBaseKV(t.fromBus);
+  // PSS/E defines the two-winding transformer Y-bus with ideal off-nominal
+  // taps t1 = V1_eff / V_bus1 on Winding 1 and t2 = V2_eff / V_bus2 on
+  // Winding 2, and leakage impedance Z_sys_pu between the 1:1 sides:
+  //   Y_11 = y_sys / t1^2,  Y_22 = y_sys / t2^2.
+  // DPSim's native Transformer places its leakage impedance on the chosen
+  // reference winding (mReferenceTerminal) and stamps Y_ref = 1 / Z_ref_pu.
+  // Therefore Z_ref_pu = Z_sys_pu * t_ref^2, which in physical ohms is
+  //   Z_ohm = Z_pu * (V_eff_ref)^2 / S_base,
+  // where V_eff_ref = effectiveWindingVoltageKV(t, winding). This guarantees
+  // exact PSS/E Y-bus equivalence and invariance between Winding1 and Winding2.
+  const double vEffKV = effectiveWindingVoltageKV(t, winding);
   const double sBaseMVA =
       t.cz == 1 ? mBaseMVA
                 : (t.impedanceBaseMVA > 0.0 ? t.impedanceBaseMVA : mBaseMVA);
-  if (!std::isfinite(vBase1KV) || vBase1KV <= 0.0 || !std::isfinite(sBaseMVA) ||
+  if (!std::isfinite(vEffKV) || vEffKV <= 0.0 || !std::isfinite(sBaseMVA) ||
       sBaseMVA <= 0.0 || !std::isfinite(t.rPu) || !std::isfinite(t.xPu))
     throw std::runtime_error(
-        "PSSE Reader: invalid transformer impedance base/data; check CZ, "
-        "BASKV, NOMVn, SBASE12, R1-2 and X1-2.");
+        "PSSE Reader: invalid transformer impedance base/data; check CW, CZ, "
+        "BASKV, NOMVn, WINDVn, SBASE12, R1-2 and X1-2.");
 
   const double zBaseOhm =
-      (vBase1KV * 1e3) * (vBase1KV * 1e3) / (sBaseMVA * 1e6);
+      (vEffKV * 1e3) * (vEffKV * 1e3) / (sBaseMVA * 1e6);
   double rPu = t.rPu;
   double xPu = t.xPu;
   if (t.cz == 3) {
     // CZ=3: R1-2 is three-phase load loss in watts; X1-2 is |Z| in pu
-    // on SBASE1-2 and the nominal winding voltage base. At 1 pu current,
-    // P_loss/S_base is the resistive pu component.
+    // on SBASE1-2. At 1 pu current, P_loss/S_base is the resistive pu part.
     if (rPu < 0.0 || xPu <= 0.0)
       throw std::runtime_error(
           "PSSE Reader: CZ=3 requires non-negative transformer load loss "
@@ -571,25 +572,7 @@ Reader::transformerImpedanceOhm(const TransformerData &t,
           "impedance magnitude; check R1-2, X1-2 and SBASE12.");
     xPu = std::sqrt(std::max(0.0, xPu * xPu - rPu * rPu));
   }
-  double rOhm = rPu * zBaseOhm;
-  double xOhm = xPu * zBaseOhm;
-  if (winding == TransformerReferenceWinding::Winding2) {
-    // The RAW impedance is always winding-1-referred. The native DPSim
-    // Transformer can instead use winding 2 as its reference; refer the
-    // physical impedance through the nominal rated-voltage ratio. Tap and
-    // phase settings remain in the ideal complex ratio, not in this scaling.
-    const double vBase2KV = (!useBusBase && t.nominal2KV > 0.0)
-                                ? t.nominal2KV
-                                : effectiveBaseKV(t.toBus);
-    if (!std::isfinite(vBase2KV) || vBase2KV <= 0.0)
-      throw std::runtime_error(
-          "PSSE Reader: invalid Winding-2 nominal/bus voltage base for "
-          "transformer impedance referral.");
-    const double referral = (vBase2KV / vBase1KV) * (vBase2KV / vBase1KV);
-    rOhm *= referral;
-    xOhm *= referral;
-  }
-  return {rOhm, xOhm};
+  return {rPu * zBaseOhm, xPu * zBaseOhm};
 }
 
 std::pair<double, double>
@@ -1507,6 +1490,37 @@ Reader::generatorRepresentation(int bus, const std::string &machineId) const {
         "PSSE Reader: no explicit generator representation for bus " +
         std::to_string(bus) + ", machine ID '" + machineId + "'.");
   return it->second;
+}
+
+void Reader::setDefaultGeneratorModel(GeneratorModelKind model,
+                                      const std::string &reason) {
+  if (reason.empty())
+    throw std::invalid_argument(
+        "PSSE Reader: default generator model selection must include a "
+        "provenance reason.");
+  if (model != GeneratorModelKind::VBR3 && model != GeneratorModelKind::VBR4 &&
+      model != GeneratorModelKind::VBR5 && model != GeneratorModelKind::VBR6a &&
+      model != GeneratorModelKind::VBR6b)
+    throw std::invalid_argument(
+        "PSSE Reader: invalid default DPSim VBR machine model.");
+  mDefaultGeneratorModel = model;
+  const char *name = model == GeneratorModelKind::VBR3    ? "VBR3"
+                     : model == GeneratorModelKind::VBR4  ? "VBR4"
+                     : model == GeneratorModelKind::VBR5  ? "VBR5"
+                     : model == GeneratorModelKind::VBR6a ? "VBR6a"
+                                                          : "VBR6b";
+  addReport({"override", 0, "", "DefaultDPSimMachineModel", name, "Override",
+             mDyrFile, 0, reason});
+}
+
+void Reader::clearDefaultGeneratorModel() {
+  if (mDefaultGeneratorModel) {
+    mDefaultGeneratorModel.reset();
+    addReport({"override", 0, "", "DefaultDPSimMachineModel", "auto",
+               "Override", mDyrFile, 0,
+               "Cleared study-wide VBR model selection; using DYR-derived "
+               "machine order (GENSAE/GENSAL -> VBR5, GENROU/GENROE -> VBR6b)"});
+  }
 }
 
 void Reader::setGeneratorModelOverride(int bus, const std::string &machineId,

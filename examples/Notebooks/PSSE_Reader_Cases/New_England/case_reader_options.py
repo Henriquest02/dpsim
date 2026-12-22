@@ -31,18 +31,9 @@ def configure_reader(reader, dpsimpy):
     l0_policy.kind = dpsimpy.PSSEL0PolicyKind.FromXl
     reader.set_default_l0_policy(l0_policy, "ALL")
 
-    # 3b) Use 4th-order VBR4 for the 10 New England GENROU machines (as in the
-    #     New England benchmark study): bus 30 in IEEE 39 bus.dyr has
-    #     Tq0_t = 0.01 s < Tq0_s = 0.035 s, which destabilizes 6th-order DP.
-    for generator in reader.generators:
-        if generator.status == 1:
-            reader.set_generator_model_override(
-                generator.bus,
-                generator.id,
-                dpsimpy.PSSEGeneratorModelKind.VBR4,
-                "New England benchmark: VBR4 avoids inverted q-axis subtransient "
-                "time constants (bus 30 Tq0_t=0.01 s < Tq0_s=0.035 s).",
-            )
+    # Note on VBR order: the Reader reads all GENROU parameters from the DYR
+    # file; the user selects MACHINE_MODEL ("auto", "VBR3", "VBR4", "VBR5",
+    # "VBR6a", or "VBR6b") directly in the SP/DP/EMT notebooks.
 
     # 4) Map all 10 EXST1 exciters (PSLF DYD, using active regulator limits
     #    VAMAX/VAMIN = +/-5.0) and all 10 IEEEST stabilizers (DYR) natively.
