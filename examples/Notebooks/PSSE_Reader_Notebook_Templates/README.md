@@ -45,8 +45,8 @@ executable and does not depend on running another notebook first.
    in `case_reader_options.py` when the Reader provides an appropriate override API.
 5. Run Stage 1. Do not proceed to a dynamic stage unless the PF has produced valid,
    finite bus-voltage results.
-6. Select the domain timestep, final time, and optional fault scenario in that
-   domain's configuration cell.
+6. Select the domain timestep, final time, synchronous machine VBR order (`MACHINE_MODEL`),
+   and optional fault scenario (`RUN_FAULT`) in that domain's configuration cell.
 7. Run Stage 2 and Stage 3. Add case-specific plots in Stage 4.
 
 ## Reader responsibilities and notebook responsibilities
@@ -58,8 +58,8 @@ machines, loads, lines, transformers, exciters, PSSs, governors, or network node
 that belong to the imported case.
 
 The notebooks own experiment-level choices: simulation timestep, final time,
-solver options exposed by DPSim, logging, optional fault location/timing/resistance,
-and result inspection/plots.
+synchronous machine VBR order (`MACHINE_MODEL`), solver options exposed by DPSim,
+logging, optional fault location/timing/resistance, and result inspection/plots.
 
 `case_reader_options.py` is a no-op by default. It contains examples of explicit
 Reader options, all commented out. In particular, zero-sequence `L0`, dynamic-load
@@ -71,6 +71,19 @@ be silently assigned.
 intentionally changes the Reader's default unsupported-section handling. The
 recommended default is to keep unsupported data as an error until support or a
 well-documented policy is available.
+
+## Synchronous machine order selection (`MACHINE_MODEL`)
+
+Each dynamic template (`01_SP_Template.ipynb`, `02_DP_Template.ipynb`,
+`03_EMT_Template.ipynb`) exposes a `MACHINE_MODEL` setting right alongside
+`RUN_FAULT`, applied via `apply_machine_model_selection(reader, dpsimpy, MACHINE_MODEL)`:
+
+- `"auto"` (or `None`): uses the Reader's source-derived default (`GENSAE`/`GENSAL` -> `VBR5`; `GENROU`/`GENROE` -> `VBR6b`).
+- `"VBR3"`, `"VBR4"`, `"VBR5"`, `"VBR6a"`, `"VBR6b"` (or a `dpsimpy.PSSEGeneratorModelKind` enum value): registers a study-wide default VBR order via `reader.set_default_generator_model(kind, reason)`. Per-generator overrides set in `case_reader_options.py` still take precedence, and classical `GENCLS` machines always remain mapped to `SynchronGeneratorTrStab`.
+
+The chosen `MACHINE_MODEL` is persisted in `run_metadata.json`. When comparing
+domains in `04_Comparison_Template.ipynb`, use the same `MACHINE_MODEL` across SP,
+DP, and EMT.
 
 ## Fault model scope
 
@@ -118,6 +131,7 @@ The Reader, templates, and helpers include built-in safeguards for extreme netwo
 - **Auto-capped logging & plots:** `MAX_BUS_LOGS = "auto"` (100), `MAX_GEN_LOGS = "auto"` (50), and `MAX_BRANCH_LOGS = "auto"` (60) log 100% of channels on small/medium cases and cap larger grids prioritizing `FAULT_BUS` + largest machines. Use `LOG_BUSES = [...]` and `LOG_DOWNSAMPLING` to tune CSV size on very large EMT runs.
 - **Unconnected `IDE=1` buses:** `connected_bus_numbers()` filters loggers, PF tables, and fault validation to buses actually present in the built `SystemTopology`.
 - **Single-step PF:** `PF_TIME_STEP = 1.0`, `PF_FINAL_TIME = 1.0` avoids redundant NRP passes.
+- **Direct MNA components & $O(1)$ lookups:** The dynamic builder instantiates validated DP/EMT components in direct MNA mode (`useSubcomponents = false`, avoiding child R/L/C subcomponents), and `common/reader_helpers.py` indexes nodes and components in a single $O(N + M)$ pass instead of calling linear `system.node()`/`system.component()` lookups inside loops.
 
 ## Local helper tests
 
